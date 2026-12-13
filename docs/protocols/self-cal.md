@@ -719,6 +719,14 @@ Volatile writes only:
 - The fine gains (0x1058) are set to 0, their payload fields are cleared, and the correction is by the core gains only.
 - A cancel is a failure.
 - Offsets outside -1024..1023 end the loop as not converged.
+- The offset loop (14.6 step 3) damps itself and has up to 40 rounds. The cores' offset registers are coupled (a step of
+  one moves other slots too), so one register step moves a slot by about 0.6 ADC step far from the solution and up to 2
+  near it, and the stock rule `o[n] = trunc(o[n] - e)` swung the cores of mode 3 of a DHO924S by +5 / -4 steps every
+  round for ever (issue #897). Each core's step is halved, down to a quarter, whenever its error changes sign; a damped
+  step is rounded and at least one register step. Known how: **verified on the unit** (DHO924S, 2026-12-13, single
+  channel runs of `oos-fpgad selfcal adc --ch 1..4` in 6 to 11 rounds each, CH4 twice, and the ADC cores stage of the
+  whole System > Self-cal run for all 11 modes twice; the run was stopped before the vertical passes and nothing was
+  saved); the undamped rule failed CH4 in 4 of 4 runs. The new tables were not used for an acquisition on the unit.
 
 `adc_plan` = table 14.7. `run_all_with` runs it before the vertical passes and hands the new trims to `configure`
 (`CalHw::use_cal_adc`), `save` publishes the new `cal_adc.hex` in a set (7.3) and `CalAdc::load` prefers it. UI: System > Self-cal > ADC cores

@@ -272,6 +272,9 @@ fn spans(hw: &mut dyn CalHw, a: &mut Afe, hi: i32, lo: i32) -> Option<([f64; 8],
     Some((s, (mn + mx) / 2.0))
 }
 
+/// Rounds of the core offset loop (self-cal.md 14.6): the stock tool stops at 20, a damped loop needs a few more.
+const OFFSET_ROUNDS: usize = 40;
+
 /// The ADC core calibration (self-cal.md 14.5/14.6) on `base` (the active cal_adc payload): per channel of `chans`
 /// the 8 core gains in single-channel mode, then the 8 core offsets of every ADC mode of the set. Needs every input
 /// of the set disconnected. The fine gains (0x1058) are set to 0 and their payload fields cleared [A: OOS corrects
@@ -388,7 +391,13 @@ pub fn adc_cores(
         hw.adc_op(&mut |a| a.channel_mode(&words, m));
         let mut o = [0i32; 8];
         let mut converged = false;
-        for _round in 0..20 {
+        // The offset registers of the cores are coupled (a step of one moves other slots too), so the response of the
+        // slots to a step is about 0.6 ADC step far from the solution and up to 2 near it (unit 2026-12-13, mode 3 of a
+        // DHO924S). A correction of the whole error then overshoots and the cores swing for ever; each core's step is
+        // halved (to a quarter) every time its error changes sign, which ends the swing.
+        let mut step = [1.0f64; 8];
+        let mut last = [0.0f64; 8];
+        for _ in 0..OFFSET_ROUNDS {
             for n in 0..8 {
                 let on = o[n];
                 hw.adc_op(&mut |a| a.core_offset(n, on));
@@ -398,9 +407,15 @@ pub fn adc_cores(
             for n in 0..8 {
                 let e = (mean[ord[n]] - 32768.0) / 16.0;
                 if e.abs() > 1.5 {
-                    o[n] = (o[n] as f64 - e).trunc() as i32;
+                    if e * last[n] < 0.0 {
+                        step[n] = (step[n] * 0.5).max(0.25);
+                    }
+                    // full steps truncate as before; a damped step is at least one register step
+                    let d = if step[n] == 1.0 { e.trunc() } else { (step[n] * e).round().abs().max(1.0) * e.signum() };
+                    o[n] -= d as i32;
                     corrected += 1;
                 }
+                last[n] = e;
             }
             if corrected == 0 {
                 converged = true;
@@ -1226,6 +1241,15 @@ mod tests {
         g: [i32; 8],
         o: [i32; 8],
         adc: crate::dho::adc::Adc,
+        /// ADC steps a slot moves per step of its own core's offset, and per step along the pattern `PAIR` (cores 0, 2,
+        /// 4 and 7 move together: 0.6 and 1.6 make a response of 0.6 for most patterns and 2.2 for that one)
+        own: f64,
+        coupled: f64,
+    }
+
+    impl Cores {
+        /// The pattern of cores that swung together on the unit (0 and 7 against 2 and 4), as a unit vector.
+        const PAIR: [f64; 8] = [0.5, 0.0, -0.5, 0.0, -0.5, 0.0, 0.0, 0.5];
     }
 
     impl CalHw for Cores {
@@ -1266,9 +1290,11 @@ mod tests {
             let mut m = [0.0; 8];
             for n in 0..8 {
                 // 25 ADC codes per DAC code around 32760, per-core gain and offset
+                let t: Vec<f64> = (0..8).map(|k| self.off_err[k] + self.o[k] as f64).collect();
+                let along: f64 = (0..8).map(|k| Cores::PAIR[k] * t[k]).sum();
                 let v = 32768.0
                     + (self.dac - 32760.0) * 25.0 * (1.0 + self.gain_err[n] + self.g[n] as f64 / 2048.0)
-                    + 16.0 * (self.off_err[n] + self.o[n] as f64);
+                    + 16.0 * (self.own * t[n] + self.coupled * Cores::PAIR[n] * along);
                 m[self.order[n]] = v.clamp(0.0, 65520.0);
             }
             Some(m)
@@ -1291,6 +1317,8 @@ mod tests {
             g: [0; 8],
             o: [0; 8],
             adc: crate::dho::adc::Adc::default(),
+            own: 1.0,
+            coupled: 0.0,
         };
         assert_eq!(core_order(&mut hw).unwrap(), [0, 2, 1, 3, 4, 6, 5, 7]);
         let out = adc_cores(&mut hw, &cal, &[1], &mut |_, _, _| {}).unwrap();
@@ -1310,6 +1338,35 @@ mod tests {
         assert_eq!(adc_plan(&[1]), (vec![1], vec![1]));
         assert_eq!(adc_plan(&[0, 1, 2, 3]).1.len(), 11);
         assert_eq!(adc_plan(&[0, 2]).1, vec![0, 2, 5]);
+    }
+
+    /// The cores of a DHO924S in mode 3 are coupled: one register step moves its slot by 0.6 ADC step, but a set of them
+    /// together by 2.2 (unit 2026-12-13, #897). A loop that corrects the whole error of each slot then overshoots by
+    /// more than it corrected and the cores swing for ever (20 rounds, error +5 / -4 steps); it has to end within the
+    /// rounds it has, at +-1.5 steps.
+    #[test]
+    fn adc_offsets_converge_when_the_cores_are_coupled() {
+        let cal = crate::dho::adc::CalAdc::from_payload(vec![0; crate::dho::adc::PAYLOAD_LEN]).unwrap();
+        for (own, coupled) in [(1.0, 0.0), (0.6, 1.6), (0.6, 1.9)] {
+            let mut hw = Cores {
+                dac: 32768.0,
+                order: [0, 2, 1, 3, 4, 6, 5, 7],
+                gain_err: [0.004, -0.006, 0.010, 0.0, -0.012, 0.003, 0.007, -0.002],
+                off_err: [31.0, -46.0, -10.0, -11.0, 48.0, -9.0, 13.0, -24.0],
+                g: [0; 8],
+                o: [0; 8],
+                adc: crate::dho::adc::Adc::default(),
+                own,
+                coupled,
+            };
+            let out = adc_cores(&mut hw, &cal, &[3], &mut |_, _, _| {})
+                .unwrap_or_else(|e| panic!("own {own} coupled {coupled}: {e}"));
+            let m = hw.adc_slots().unwrap();
+            assert!(m.iter().all(|x| (x - 32768.0).abs() <= 24.0), "own {own} coupled {coupled}: slots {m:?}");
+            for n in 0..8 {
+                assert_eq!(out.get16(crate::dho::adc::CalAdc::off_at(3, n)), hw.o[n]);
+            }
+        }
     }
 
     #[test]

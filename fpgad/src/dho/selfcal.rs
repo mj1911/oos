@@ -296,13 +296,27 @@ fn selfcal_all(
         let adc_base = if has("--adc") { cal_adc } else { None };
         let t0 = std::time::Instant::now();
         let mut last = String::new();
-        let r = sc::run_all_with(unit, cal, adc_base, &[ch], has("--zero"), &mut |d, t, s| {
+        // (prototype) --all-ch: the four channels in one run and one publication; --fast: the predicting entry
+        let chans: Vec<usize> = if has("--all-ch") { (0..4).collect() } else { vec![ch] };
+        let mut show = |d: usize, t: usize, s: &str| {
             if s != last {
                 println!("  {:6.1} s  {}/{}  {}", t0.elapsed().as_secs_f64(), d, t, s);
                 last = s.to_string();
             }
-        })?;
-        println!("  {} configurations, largest change {:.2} %", r.measured, r.worst * 100.0);
+        };
+        let r = if has("--fast") {
+            let (r, fell) = sc::run_all_fast(unit, cal, adc_base, &chans, has("--zero"), &waits(x.args)?, &mut show)?;
+            println!("  fast: {} of {} entries fell back to the search", fell, r.measured);
+            r
+        } else {
+            sc::run_all_with(unit, cal, adc_base, &chans, has("--zero"), &mut show)?
+        };
+        println!(
+            "  {} configurations, largest change {:.2} %, {:.1} s",
+            r.measured,
+            r.worst * 100.0,
+            t0.elapsed().as_secs_f64()
+        );
         if has("--save") {
             println!("  published {}", sc::save(&r, rigol, x.sel.selected)?);
         }

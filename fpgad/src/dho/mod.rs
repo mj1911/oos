@@ -39,6 +39,7 @@
 //!     (prototype) vertical --timing: one line per configuration with the time of each stage;
 //!     curve: per configuration S (DAC window), C (settle after the switch), D (DAC delays), N (noise) lines;
 //!     compare [--no-table] [--config-ms X --dac-ms Y --zero-ms Z]: the old and the predicting entry, R lines
+//!     all --fast [--all-ch] [waits as compare]: the whole run with the predicting entry; --all-ch: CH1..CH4
 //!   oos-fpgad afg sine|square|ramp|pulse|noise|dc --freq 1000 --ampl 1 [--offset 0] [--duty 50] [--symmetry 50]
 //!                 [--edge s] [--mod am|fm|pm --mod-rate Hz --depth % --dev Hz|deg --mod-shape sine|square|triangle|up|down]
 //!                 [--execute] | afg off [--execute]

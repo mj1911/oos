@@ -137,6 +137,34 @@ pub fn run_all_with(
     zero: bool,
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Result<Results, String> {
+    run_all_inner(hw, cal, adc, chans, zero, None, progress).map(|(r, _)| r)
+}
+
+/// `run_all_with` with the predicting entry (`vertical_entry_fast`), the guess of each configuration from the pass's
+/// block, and the waits `w` (prototype); also returns how many entries fell back to the old search.
+pub fn run_all_fast(
+    hw: &mut dyn CalHw,
+    cal: &Cal,
+    adc: Option<&crate::dho::adc::CalAdc>,
+    chans: &[usize],
+    zero: bool,
+    w: &Waits,
+    progress: &mut dyn FnMut(usize, usize, &str),
+) -> Result<(Results, usize), String> {
+    run_all_inner(hw, cal, adc, chans, zero, Some(w), progress)
+}
+
+/// The loop of `run_all_with` (`fast`: `None`) and `run_all_fast`.
+fn run_all_inner(
+    hw: &mut dyn CalHw,
+    cal: &Cal,
+    adc: Option<&crate::dho::adc::CalAdc>,
+    chans: &[usize],
+    zero: bool,
+    fast: Option<&Waits>,
+    progress: &mut dyn FnMut(usize, usize, &str),
+) -> Result<(Results, usize), String> {
+    let mut fell = 0;
     let mut adc_new = None;
     if let Some(base) = adc {
         let r = adc_cores(hw, base, chans, progress)?;
@@ -185,8 +213,17 @@ pub fn run_all_with(
                     total,
                     &format!("CH{} pass {} of 4, configuration {} of {}", ch + 1, var + 1, k + 1, tuples.len()),
                 );
-                let m = vertical_entry(hw, &mut a, cal, *g, &zt)
-                    .ok_or_else(|| format!("CH{} {:?}: no measurement", ch + 1, g))?;
+                let m = match fast {
+                    None => vertical_entry(hw, &mut a, cal, *g, &zt),
+                    Some(w) => {
+                        let guess = guess_from_table(&table, *g, cal.lsb(ch, g[0] as usize));
+                        vertical_entry_fast(hw, &mut a, cal, *g, &zt, guess, w).map(|(e, st)| {
+                            fell += st.fell_back as usize;
+                            e
+                        })
+                    }
+                }
+                .ok_or_else(|| format!("CH{} {:?}: no measurement", ch + 1, g))?;
                 if let Some(e) = table.iter().find(|e| e.g == *g) {
                     r.worst = r.worst.max((m.scale / e.scale - 1.0).abs());
                 }
@@ -201,7 +238,7 @@ pub fn run_all_with(
     }
     progress(total, total, "done");
     r.adc = adc_new;
-    Ok(r)
+    Ok((r, fell))
 }
 
 /// Publishes the results as OOS's new calibration set (`calfile::publish`, self-cal.md 7.3). The tables are edited
@@ -1090,8 +1127,8 @@ fn probe(hw: &mut dyn CalHw, a: &mut Afe, w: &Waits, pts: &mut Vec<(i32, f64)>, 
 }
 
 /// Reads until two points at different codes are not clipped: first at the guess's codes for the two targets (else
-/// at 30000); while every read clips, between the closest reads on opposite rails, else halfway toward the window
-/// end where the ADC moves to the other rail (`sign`: how the ADC moves with the code; turned once); from one point
+/// at 30000); while every read clips, between the closest reads on opposite rails, else at the window end where the
+/// ADC moves to the other rail (`sign`: how the ADC moves with the code; turned once); from one point
 /// that is not clipped, a step of 200 codes toward the middle of the ADC range, halved after a read that clipped.
 fn two_points(
     hw: &mut dyn CalHw,
@@ -1162,7 +1199,7 @@ fn two_points(
                     (sign, turned) = (-sign, true);
                     continue;
                 }
-                (far + edge) / 2
+                edge
             }
         };
         probe(hw, a, w, pts, next)?;
@@ -1679,9 +1716,17 @@ mod tests {
     fn fast_entry_survives_a_wrong_guess() {
         let Some((cal, _)) = unit_cal() else { return };
         let old = old_entry(model(25.0, 31000.0), &cal, UP).unwrap();
-        for guess in [Guess { zero: 34000, slope: 17.5 }, Guess { zero: 31000, slope: -25.0 }] {
-            let (e, _) = fast_entry(&mut model(25.0, 31000.0), &cal, UP, Some(guess)).unwrap();
+        // the last one: both probes clip on one rail and the search starts the wrong way (2026-12-17, the table's
+        // inverting paths against a model that rises everywhere)
+        let wrong = [
+            Guess { zero: 34000, slope: 17.5 },
+            Guess { zero: 31000, slope: -25.0 },
+            Guess { zero: 32875, slope: -41.0 },
+        ];
+        for guess in wrong {
+            let (e, st) = fast_entry(&mut model(25.0, 31000.0), &cal, UP, Some(guess)).unwrap();
             same(&e, &old);
+            assert!(!st.fell_back, "{:?} {:?}", guess, st);
         }
     }
 
@@ -1767,6 +1812,61 @@ mod tests {
         // one read right after the step shows the lag; a stable mean would hide it
         let half = on_line(25.0, 31000.0, 31001);
         assert!(c.delays.iter().all(|d| (d.1 - half).abs() < 1.0), "{:?}", c.delays);
+    }
+
+    #[test]
+    fn run_all_fast_gives_the_results_of_run_all() {
+        let Some((cal, _)) = unit_cal() else { return };
+        let old = run_all(&mut model(25.0, 31000.0), &cal, &[0], false, &mut |_, _, _| {}).unwrap();
+        let (new, fell) =
+            run_all_fast(&mut model(25.0, 31000.0), &cal, None, &[0], false, &W, &mut |_, _, _| {}).unwrap();
+        assert_eq!((new.measured, fell), (old.measured, 0));
+        assert_eq!(new.blocks.len(), old.blocks.len());
+        for ((nv, nc, nb), (ov, oc, ob)) in new.blocks.iter().zip(&old.blocks) {
+            assert_eq!((nv, nc), (ov, oc));
+            let (ne, oe) = (entries_of(nb), entries_of(ob));
+            assert_eq!(ne.len(), oe.len());
+            for (n, o) in ne.iter().zip(&oe) {
+                assert_eq!(n.g, o.g);
+                same(n, o);
+            }
+        }
+    }
+
+    /// A model that the user cancels after `after` ADC reads.
+    struct Cancelled {
+        m: Model,
+        after: usize,
+    }
+
+    impl CalHw for Cancelled {
+        fn apply(&mut self, ops: &[Op]) {
+            self.m.apply(ops)
+        }
+        fn afe_read(&mut self, ch: usize, reg: u8) -> u16 {
+            self.m.afe_read(ch, reg)
+        }
+        fn adc_mean(&mut self, ch: usize) -> Option<f64> {
+            self.m.adc_mean(ch)
+        }
+        fn sleep_ms(&mut self, ms: u32) {
+            self.m.sleep_ms(ms)
+        }
+        fn cancelled(&mut self) -> bool {
+            self.m.reads >= self.after
+        }
+        fn configure(&mut self, ch: usize, bw: u32) -> Result<Afe, String> {
+            self.m.configure(ch, bw)
+        }
+    }
+
+    #[test]
+    fn run_all_fast_stops_on_cancel() {
+        let Some((cal, _)) = unit_cal() else { return };
+        let mut hw = Cancelled { m: model(25.0, 31000.0), after: 100 };
+        let r = run_all_fast(&mut hw, &cal, None, &[0], false, &W, &mut |_, _, _| {});
+        assert_eq!(r.err(), Some("cancelled".to_string()));
+        assert!(hw.m.reads < 200, "stopped soon after the cancel: {} reads", hw.m.reads);
     }
 
     #[test]

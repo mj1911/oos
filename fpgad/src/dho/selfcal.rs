@@ -19,6 +19,7 @@ struct UnitHw {
     bar: Bar1,
     afe: afe::GpioAfe,
     steps: usize,
+    t0: std::time::Instant,
 }
 
 #[cfg(target_os = "linux")]
@@ -56,6 +57,9 @@ impl oos_hal::dho::selfcal::CalHw for UnitHw {
     }
     fn sleep_ms(&mut self, ms: u32) {
         std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    }
+    fn now_ms(&mut self) -> f64 {
+        self.t0.elapsed().as_secs_f64() * 1000.0
     }
 }
 
@@ -298,7 +302,7 @@ fn selfcal_all(
 fn selfcal_afe(x: &Job, bar: Bar1, afe_bus: afe::GpioAfe, state: &seq::State) -> Result<(), String> {
     let (what, ch) = (x.what, x.ch);
     let mut a = state.afe[ch].clone();
-    let mut hw = UnitHw { bar, afe: afe_bus, steps: 0 };
+    let mut hw = UnitHw { bar, afe: afe_bus, steps: 0, t0: std::time::Instant::now() };
     let t0 = std::time::Instant::now();
     match what {
         "zero" => selfcal_zero(x, &mut hw, &mut a, t0)?,
@@ -366,10 +370,24 @@ fn selfcal_vertical(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::I
     let zt = cal.zero_trims(ch);
     let mut got = Vec::new();
     for g in tuples {
-        let Some(e) = sc::vertical_entry(hw, a, cal, *g, &zt) else {
+        let Some((e, st)) = sc::vertical_entry_timed(hw, a, cal, *g, &zt) else {
             println!("  {:?}: no result", g);
             continue;
         };
+        if has("--timing") {
+            println!(
+                "T {} scale {:.0} zero {} settle {:.0} hi {:.0} lo {:.0} zero_ms {:.0} reads {} rounds {}",
+                g.map(|x| x.to_string()).join(","),
+                e.scale,
+                e.zero,
+                st.settle_ms,
+                st.hi_ms,
+                st.lo_ms,
+                st.zero_ms,
+                st.reads,
+                st.rounds
+            );
+        }
         let t = entries.iter().find(|x| x.g == *g);
         println!(
             "  {:?}: scale {:.0} nV/div (table {:.0}, {:+.2} %), zero {} (table {})  t {:.0} s",

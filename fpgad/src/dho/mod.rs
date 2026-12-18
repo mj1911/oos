@@ -32,6 +32,7 @@
 //!                                          --scan: scan bit instead of roll, logs 0x1204 / 0x40d0, restarts after done
 //!   oos-fpgad selfcal entry|zero|vertical|all [--adc] --ch N [--var 0..3] [--tuple ig,vga,att,sga,sgar,mux,muxr] [--limit n]
 //!                                          [--execute] [--save]
+//!     (prototype) vertical --timing: one line per configuration with the time of each stage
 //!                                          self-calibration (docs/protocols/self-cal.md), inputs open: `entry` measures one
 //!                                          gain configuration and compares it with the table, `zero` the AFE zero trims,
 //!                                          `vertical` one bandwidth block; --save publishes a new set in /oos/cal only

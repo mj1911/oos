@@ -39,6 +39,64 @@ pub trait CalHw {
     }
     /// Use these ADC core trims for every later `configure` (after the ADC core calibration).
     fn use_cal_adc(&mut self, _c: crate::dho::adc::CalAdc) {}
+    /// Milliseconds on a monotonic clock, for the timing of a calibration step (0 where there is none).
+    fn now_ms(&mut self) -> f64 {
+        0.0
+    }
+}
+
+/// A `CalHw` that counts the ADC reads of another one.
+struct Counting<'a> {
+    hw: &'a mut dyn CalHw,
+    reads: usize,
+}
+
+impl CalHw for Counting<'_> {
+    fn apply(&mut self, ops: &[Op]) {
+        self.hw.apply(ops)
+    }
+    fn afe_read(&mut self, ch: usize, reg: u8) -> u16 {
+        self.hw.afe_read(ch, reg)
+    }
+    fn adc_mean(&mut self, ch: usize) -> Option<f64> {
+        self.reads += 1;
+        self.hw.adc_mean(ch)
+    }
+    fn sleep_ms(&mut self, ms: u32) {
+        self.hw.sleep_ms(ms)
+    }
+    fn cancelled(&mut self) -> bool {
+        self.hw.cancelled()
+    }
+    fn configure(&mut self, ch: usize, bw: u32) -> Result<Afe, String> {
+        self.hw.configure(ch, bw)
+    }
+    fn adc_op(&mut self, f: &mut dyn FnMut(&mut crate::dho::adc::Adc) -> Vec<crate::dho::adc::Wr>) {
+        self.hw.adc_op(f)
+    }
+    fn adc_slots(&mut self) -> Option<[f64; 8]> {
+        self.hw.adc_slots()
+    }
+    fn use_cal_adc(&mut self, c: crate::dho::adc::CalAdc) {
+        self.hw.use_cal_adc(c)
+    }
+    fn now_ms(&mut self) -> f64 {
+        self.hw.now_ms()
+    }
+}
+
+/// Where the time of one vertical entry went (prototype of the faster self-cal).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EntryStats {
+    pub settle_ms: f64,
+    pub hi_ms: f64,
+    pub lo_ms: f64,
+    pub zero_ms: f64,
+    /// ADC reads (`adc_mean`) of the entry
+    pub reads: usize,
+    pub rounds: usize,
+    /// the fast entry gave up and measured the old way
+    pub fell_back: bool,
 }
 
 /// Bandwidth codes of the four vertical passes (filters S20M, 155 M, 315 M, (3, 3, 7)) -> block groups 0..3.
@@ -780,17 +838,37 @@ pub fn vertical_entry(
     g: [i32; 7],
     zero_trims: &[i32; 20],
 ) -> Option<Entry> {
+    vertical_entry_timed(hw, a, cal, g, zero_trims).map(|(e, _)| e)
+}
+
+/// `vertical_entry` with the time of each stage and the count of ADC reads.
+pub fn vertical_entry_timed(
+    hw: &mut dyn CalHw,
+    a: &mut Afe,
+    cal: &Cal,
+    g: [i32; 7],
+    zero_trims: &[i32; 20],
+) -> Option<(Entry, EntryStats)> {
+    let hw = &mut Counting { hw, reads: 0 };
+    let mut st = EntryStats::default();
     let ch = a.ch;
     // the configuration exactly as normal operation sets it (incl. the bandwidth trims of the path) [A: with
     // the trims of the channel's current scale the unit showed up to 0.03 div of zero error]
+    let t = hw.now_ms();
     run(hw, a, |a, o| a.set_config(o, cal, g, zero_trims));
     hw.sleep_ms(1000);
+    st.settle_ms = hw.now_ms() - t;
     let lsb = cal.lsb(ch, g[0] as usize);
     let mut last = None;
     let debug = std::env::var("OOS_CAL_DEBUG").is_ok();
     for _ in 0..20 {
+        st.rounds += 1;
+        let t = hw.now_ms();
         let hi = dac_for(hw, a, ADC_HI);
+        let t1 = hw.now_ms();
         let lo = dac_for(hw, a, ADC_LO);
+        st.hi_ms += t1 - t;
+        st.lo_ms += hw.now_ms() - t1;
         if debug {
             eprintln!("selfcal {:?}: hi {:?} lo {:?}", g, hi, lo);
         }
@@ -805,6 +883,7 @@ pub fn vertical_entry(
         // +-3 division points missed the centre by up to 0.06 div on the inverting paths of the unit (2026-11-03)
         let slope = (a_hi - a_lo) / (c_hi - c_lo) as f64;
         let mut ok = false;
+        let t = hw.now_ms();
         for _ in 0..4 {
             run(hw, a, |a, o| a.set_dac(o, zero));
             hw.sleep_ms(300);
@@ -819,12 +898,14 @@ pub fn vertical_entry(
             }
             zero -= ((m - ADC_ZERO) / slope).round() as i32;
         }
+        st.zero_ms += hw.now_ms() - t;
         last = Some(Entry { g, scale, zero });
         if ok {
             break;
         }
     }
-    last
+    st.reads = hw.reads;
+    last.map(|e| (e, st))
 }
 
 /// Every row takes the configuration with the smallest measured scale above the row's key; digital
@@ -1069,6 +1150,8 @@ mod tests {
         slope: f64,
         zero: f64,
         writes: usize,
+        /// `adc_mean` calls
+        reads: usize,
     }
 
     impl Model {
@@ -1076,7 +1159,7 @@ mod tests {
             let thr = [(0x23, 1500), (0x26, 600), (0x35, 70), (0x29, 70), (0x07, 40), (0x27, 180), (0x06, 30)]
                 .into_iter()
                 .collect();
-            Model { regs: [0; 0x40], last: 0, thr, slope, zero, writes: 0 }
+            Model { regs: [0; 0x40], last: 0, thr, slope, zero, writes: 0, reads: 0 }
         }
         /// The search index the last trim write stands for.
         fn index(&self) -> i32 {
@@ -1120,6 +1203,7 @@ mod tests {
             }
         }
         fn adc_mean(&mut self, _ch: usize) -> Option<f64> {
+            self.reads += 1;
             Some((ADC_ZERO + self.slope * (self.regs[0x28] as f64 - self.zero)).clamp(0.0, 65535.0))
         }
         fn sleep_ms(&mut self, _ms: u32) {}
@@ -1172,6 +1256,19 @@ mod tests {
         let mut m = Model::new(-25.0, 33000.0);
         let e = vertical_entry(&mut m, &mut Afe::new(0), &cal, [1, 2, 2, 3, 0, 3, 0], &cal.zero_trims(0)).unwrap();
         assert!((e.zero - 33000).abs() <= 1, "inverting zero {}", e.zero);
+    }
+
+    #[test]
+    fn timed_entry_gives_the_same_entry_and_counts_its_reads() {
+        let Some((cal, _)) = unit_cal() else { return };
+        let g = [0, 1, 2, 1, 0, 2, 1];
+        let old =
+            vertical_entry(&mut Model::new(25.0, 31000.0), &mut Afe::new(0), &cal, g, &cal.zero_trims(0)).unwrap();
+        let mut m = Model::new(25.0, 31000.0);
+        let (e, s) = vertical_entry_timed(&mut m, &mut Afe::new(0), &cal, g, &cal.zero_trims(0)).unwrap();
+        assert_eq!(e, old);
+        assert_eq!(s.reads, m.reads);
+        assert!(s.reads >= 20 && s.rounds == 1 && !s.fell_back, "{:?}", s);
     }
 
     #[test]

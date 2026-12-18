@@ -908,6 +908,268 @@ pub fn vertical_entry_timed(
     last.map(|e| (e, st))
 }
 
+/// The waits of a vertical entry: after the configuration, after a DAC write, after a zero refinement step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Waits {
+    pub config_ms: u32,
+    pub dac_ms: u32,
+    pub zero_ms: u32,
+}
+
+impl Waits {
+    /// The waits of `vertical_entry`.
+    pub const TODAY: Waits = Waits { config_ms: 1000, dac_ms: 30, zero_ms: 300 };
+}
+
+/// What a configuration's line is expected to be: the DAC code for ADC 32752 and the ADC codes per DAC code (signed).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Guess {
+    pub zero: i32,
+    pub slope: f64,
+}
+
+/// ADC means outside this range are taken as clipped.
+const UNCLIPPED: std::ops::RangeInclusive<f64> = 1000.0..=64535.0;
+/// The DAC window of the searches.
+const WINDOW: (i32, i32) = (20000, 40000);
+
+fn clipped(m: f64) -> bool {
+    !UNCLIPPED.contains(&m)
+}
+
+/// The guess of configuration `g` from a table of entries: its zero code, and its slope from the scale and the LSB of
+/// its input-gain path, with the sign of `lsb` (self-cal.md 2.2: the attenuated paths invert) [A].
+pub fn guess_from_table(table: &[Entry], g: [i32; 7], lsb: f64) -> Option<Guess> {
+    let e = table.iter().find(|e| e.g == g)?;
+    if e.scale <= 0.0 || lsb == 0.0 {
+        return None;
+    }
+    let cpd = e.scale / (lsb.abs() * 1e9);
+    Some(Guess { zero: e.zero, slope: crate::dho::readout::CODES_PER_DIV / cpd * lsb.signum() })
+}
+
+/// Least-squares line (slope, ADC at DAC 0) through the points that are not clipped; `None` without two such points at
+/// different codes.
+pub fn line_fit(points: &[(i32, f64)]) -> Option<(f64, f64)> {
+    let p: Vec<(f64, f64)> = points.iter().filter(|(_, m)| !clipped(*m)).map(|&(c, m)| (c as f64, m)).collect();
+    if p.len() < 2 {
+        return None;
+    }
+    let n = p.len() as f64;
+    let (mx, my) = (p.iter().map(|q| q.0).sum::<f64>() / n, p.iter().map(|q| q.1).sum::<f64>() / n);
+    let sxx: f64 = p.iter().map(|q| (q.0 - mx).powi(2)).sum();
+    if sxx == 0.0 {
+        return None;
+    }
+    let slope = p.iter().map(|q| (q.0 - mx) * (q.1 - my)).sum::<f64>() / sxx;
+    Some((slope, my - slope * mx))
+}
+
+/// `vertical_entry` that predicts the DAC codes from a line through two reads (started from `guess` when there is one)
+/// instead of bisecting, with the waits `w`; where a check fails it measures the old way (`fell_back`).
+pub fn vertical_entry_fast(
+    hw: &mut dyn CalHw,
+    a: &mut Afe,
+    cal: &Cal,
+    g: [i32; 7],
+    zero_trims: &[i32; 20],
+    guess: Option<Guess>,
+    w: &Waits,
+) -> Option<(Entry, EntryStats)> {
+    let mut st = EntryStats { rounds: 1, ..EntryStats::default() };
+    let got = {
+        let hw = &mut Counting { hw: &mut *hw, reads: 0 };
+        let r = fast_try(hw, a, cal, g, zero_trims, guess, w, &mut st);
+        st.reads = hw.reads;
+        r
+    };
+    if let Some(e) = got {
+        return Some((e, st));
+    }
+    let (e, old) = vertical_entry_timed(hw, a, cal, g, zero_trims)?;
+    st.fell_back = true;
+    st.settle_ms += old.settle_ms;
+    st.hi_ms += old.hi_ms;
+    st.lo_ms += old.lo_ms;
+    st.zero_ms += old.zero_ms;
+    st.reads += old.reads;
+    st.rounds += old.rounds;
+    Some((e, st))
+}
+
+/// The fast entry; `None` where a check fails.
+#[allow(clippy::too_many_arguments)] // the entry's inputs and its stats, as `vertical_entry_fast` takes them
+fn fast_try(
+    hw: &mut dyn CalHw,
+    a: &mut Afe,
+    cal: &Cal,
+    g: [i32; 7],
+    zero_trims: &[i32; 20],
+    guess: Option<Guess>,
+    w: &Waits,
+    st: &mut EntryStats,
+) -> Option<Entry> {
+    let ch = a.ch;
+    let t = hw.now_ms();
+    run(hw, a, |a, o| a.set_config(o, cal, g, zero_trims));
+    hw.sleep_ms(w.config_ms);
+    st.settle_ms = hw.now_ms() - t;
+    let inside = |c: i32| c.clamp(WINDOW.0, WINDOW.1);
+    let t = hw.now_ms();
+    // which way the ADC rises with the DAC code: the guess's, else the input-gain path's (self-cal.md 2.2) [A]
+    let sign = match guess {
+        Some(gs) if gs.slope != 0.0 => gs.slope.signum(),
+        _ => cal.lsb(ch, g[0] as usize).signum(),
+    };
+    let mut pts = Vec::new();
+    two_points(hw, a, w, guess, if sign == 0.0 { 1.0 } else { sign }, &mut pts)?;
+    let (slope, b) = line_fit(&pts)?;
+    if slope.abs() < 1e-6 {
+        return None;
+    }
+    let tol = (0.6 * slope.abs()).max(16.0);
+    // the code for `target`: a read already near it, else the line's code, read, with up to two corrections; a code
+    // at a window end stands for the closer end (as `dac_for`)
+    let hit = |hw: &mut dyn CalHw, a: &mut Afe, pts: &mut Vec<(i32, f64)>, target: f64| -> Option<(i32, f64)> {
+        let near = pts
+            .iter()
+            .filter(|p| (p.1 - target).abs() <= tol)
+            .min_by(|x, y| (x.1 - target).abs().total_cmp(&(y.1 - target).abs()));
+        if let Some(&p) = near {
+            return Some(p);
+        }
+        let mut c = inside(((target - b) / slope).round() as i32);
+        let mut m = probe(hw, a, w, pts, c)?;
+        for _ in 0..2 {
+            if (m - target).abs() <= tol || ((c == WINDOW.0 || c == WINDOW.1) && !clipped(m)) {
+                return Some((c, m));
+            }
+            c = inside(c - ((m - target) / slope).round() as i32);
+            m = probe(hw, a, w, pts, c)?;
+        }
+        ((m - target).abs() <= tol).then_some((c, m))
+    };
+    let (c_hi, a_hi) = hit(hw, a, &mut pts, ADC_HI)?;
+    let t1 = hw.now_ms();
+    st.hi_ms = t1 - t;
+    let (c_lo, a_lo) = hit(hw, a, &mut pts, ADC_LO)?;
+    st.lo_ms = hw.now_ms() - t1;
+    if c_hi == c_lo || (a_hi - a_lo).abs() < 1.0 {
+        return None;
+    }
+    // the two final reads must lie on the line the probes gave
+    let s2 = (a_hi - a_lo) / (c_hi - c_lo) as f64;
+    if (s2 / slope - 1.0).abs() > 0.05 {
+        return None;
+    }
+    let cpd = (c_hi - c_lo) as f64 / ((a_hi - a_lo) / crate::dho::readout::CODES_PER_DIV);
+    let scale = (cal.lsb(ch, g[0] as usize) * cpd).abs() * 1e9;
+    let mut zero = c_hi - ((a_hi - ADC_ZERO) * (c_hi - c_lo) as f64 / (a_hi - a_lo)).trunc() as i32;
+    let t = hw.now_ms();
+    for _ in 0..2 {
+        run(hw, a, |a, o| a.set_dac(o, zero));
+        hw.sleep_ms(w.zero_ms);
+        let m = mean_stable(hw, ch)?;
+        if (m - ADC_ZERO).abs() <= (0.6 * s2.abs()).max(8.0) {
+            st.zero_ms = hw.now_ms() - t;
+            return Some(Entry { g, scale, zero });
+        }
+        zero -= ((m - ADC_ZERO) / s2).round() as i32;
+    }
+    None
+}
+
+/// Sets the offset DAC to `c`, waits, reads the stable mean and keeps the point.
+fn probe(hw: &mut dyn CalHw, a: &mut Afe, w: &Waits, pts: &mut Vec<(i32, f64)>, c: i32) -> Option<f64> {
+    let ch = a.ch;
+    run(hw, a, |a, o| a.set_dac(o, c));
+    hw.sleep_ms(w.dac_ms);
+    let m = mean_stable(hw, ch)?;
+    pts.push((c, m));
+    Some(m)
+}
+
+/// Reads until two points at different codes are not clipped: first at the guess's codes for the two targets (else
+/// at 30000); while every read clips, between the closest reads on opposite rails, else halfway toward the window
+/// end where the ADC moves to the other rail (`sign`: how the ADC moves with the code; turned once); from one point
+/// that is not clipped, a step of 200 codes toward the middle of the ADC range, halved after a read that clipped.
+fn two_points(
+    hw: &mut dyn CalHw,
+    a: &mut Afe,
+    w: &Waits,
+    guess: Option<Guess>,
+    mut sign: f64,
+    pts: &mut Vec<(i32, f64)>,
+) -> Option<()> {
+    let inside = |c: i32| c.clamp(WINDOW.0, WINDOW.1);
+    let low = |m: f64| m < *UNCLIPPED.start();
+    match guess {
+        Some(gs) if gs.slope.abs() > 1e-6 => {
+            let at = |target: f64| inside(gs.zero + ((target - ADC_ZERO) / gs.slope).round() as i32);
+            let (p, q) = (at(ADC_HI), at(ADC_LO));
+            probe(hw, a, w, pts, p)?;
+            if q != p {
+                probe(hw, a, w, pts, q)?;
+            }
+        }
+        _ => {
+            probe(hw, a, w, pts, 30000)?;
+        }
+    }
+    let (mut step, mut turned) = (200, false);
+    for _ in 0..20 {
+        let fine: Vec<(i32, f64)> = pts.iter().filter(|p| !clipped(p.1)).copied().collect();
+        if fine.iter().any(|p| p.0 != fine[0].0) {
+            return Some(());
+        }
+        let next = if let Some(&(c0, m0)) = fine.last() {
+            if pts.last().is_some_and(|p| clipped(p.1)) {
+                step /= 2;
+            }
+            if step < 1 {
+                return None;
+            }
+            let dir = if m0 < ADC_ZERO { sign } else { -sign } as i32;
+            let c = inside(c0 + dir * step);
+            if c == c0 {
+                inside(c0 - dir * step)
+            } else {
+                c
+            }
+        } else {
+            let pair = pts
+                .iter()
+                .flat_map(|x| pts.iter().map(move |y| (x, y)))
+                .filter(|(x, y)| low(x.1) && !low(y.1))
+                .min_by_key(|(x, y)| (x.0 - y.0).abs());
+            if let Some((x, y)) = pair {
+                if (x.0 - y.0).abs() <= 1 {
+                    return None;
+                }
+                (x.0 + y.0) / 2
+            } else {
+                // one rail only: the ADC reaches the other one where the code moves with `sign` off the low rail
+                let dir = if low(pts[0].1) { sign } else { -sign };
+                let (far, edge) = if dir > 0.0 {
+                    (pts.iter().map(|p| p.0).max()?, WINDOW.1)
+                } else {
+                    (pts.iter().map(|p| p.0).min()?, WINDOW.0)
+                };
+                if far == edge {
+                    if turned {
+                        return None;
+                    }
+                    (sign, turned) = (-sign, true);
+                    continue;
+                }
+                (far + edge) / 2
+            }
+        };
+        probe(hw, a, w, pts, next)?;
+    }
+    None
+}
+
 /// Every row takes the configuration with the smallest measured scale above the row's key; digital
 /// gain = scale / key, zero = its DAC code. Rows without a candidate keep their record.
 pub fn rebuild_scales(block: &mut [Rec], keys: &[i64], entries: &[Entry]) {
@@ -1152,6 +1414,12 @@ mod tests {
         writes: usize,
         /// `adc_mean` calls
         reads: usize,
+        /// a bent path: adds bend * (dac - zero)^2 to the mean
+        bend: f64,
+        /// the fraction of the last DAC step the first read after a DAC write does not see yet
+        lag: f64,
+        prev_dac: f64,
+        fresh: bool,
     }
 
     impl Model {
@@ -1159,7 +1427,19 @@ mod tests {
             let thr = [(0x23, 1500), (0x26, 600), (0x35, 70), (0x29, 70), (0x07, 40), (0x27, 180), (0x06, 30)]
                 .into_iter()
                 .collect();
-            Model { regs: [0; 0x40], last: 0, thr, slope, zero, writes: 0, reads: 0 }
+            Model {
+                regs: [0; 0x40],
+                last: 0,
+                thr,
+                slope,
+                zero,
+                writes: 0,
+                reads: 0,
+                bend: 0.0,
+                lag: 0.0,
+                prev_dac: 0.0,
+                fresh: false,
+            }
         }
         /// The search index the last trim write stands for.
         fn index(&self) -> i32 {
@@ -1186,6 +1466,10 @@ mod tests {
         fn apply(&mut self, ops: &[Op]) {
             for op in ops {
                 if let Op::Afe { reg, val, .. } = *op {
+                    if reg == 0x28 {
+                        self.prev_dac = self.regs[0x28] as f64;
+                        self.fresh = true;
+                    }
                     self.regs[reg as usize] = val;
                     if self.thr.contains_key(&reg) {
                         self.last = reg;
@@ -1204,7 +1488,13 @@ mod tests {
         }
         fn adc_mean(&mut self, _ch: usize) -> Option<f64> {
             self.reads += 1;
-            Some((ADC_ZERO + self.slope * (self.regs[0x28] as f64 - self.zero)).clamp(0.0, 65535.0))
+            let mut d = self.regs[0x28] as f64;
+            if self.fresh {
+                d -= self.lag * (d - self.prev_dac);
+                self.fresh = false;
+            }
+            let x = d - self.zero;
+            Some((ADC_ZERO + self.slope * x + self.bend * x * x).clamp(0.0, 65535.0))
         }
         fn sleep_ms(&mut self, _ms: u32) {}
         fn configure(&mut self, ch: usize, _bw: u32) -> Result<Afe, String> {
@@ -1269,6 +1559,131 @@ mod tests {
         assert_eq!(e, old);
         assert_eq!(s.reads, m.reads);
         assert!(s.reads >= 20 && s.rounds == 1 && !s.fell_back, "{:?}", s);
+    }
+
+    const W: Waits = Waits { config_ms: 200, dac_ms: 5, zero_ms: 50 };
+    const UP: [i32; 7] = [0, 1, 2, 1, 0, 2, 1];
+    const INV: [i32; 7] = [1, 2, 2, 3, 0, 3, 0];
+
+    fn model(slope: f64, zero: f64) -> Model {
+        Model::new(slope, zero)
+    }
+
+    fn old_entry(m: Model, cal: &Cal, g: [i32; 7]) -> Option<Entry> {
+        vertical_entry(&mut { m }, &mut Afe::new(0), cal, g, &cal.zero_trims(0))
+    }
+
+    fn fast_entry(m: &mut Model, cal: &Cal, g: [i32; 7], guess: Option<Guess>) -> Option<(Entry, EntryStats)> {
+        vertical_entry_fast(m, &mut Afe::new(0), cal, g, &cal.zero_trims(0), guess, &W)
+    }
+
+    fn same(new: &Entry, old: &Entry) {
+        assert!((new.zero - old.zero).abs() <= 1, "zero {} old {}", new.zero, old.zero);
+        assert!((new.scale / old.scale - 1.0).abs() < 2e-3, "scale {} old {}", new.scale, old.scale);
+    }
+
+    #[test]
+    fn fast_entry_matches_the_old_one_without_a_table() {
+        let Some((cal, _)) = unit_cal() else { return };
+        for (slope, zero, g) in [(25.0, 31000.0, UP), (-25.0, 33000.0, INV)] {
+            let old = old_entry(model(slope, zero), &cal, g).unwrap();
+            let (e, st) = fast_entry(&mut model(slope, zero), &cal, g, None).unwrap();
+            same(&e, &old);
+            // a point costs two reads (`mean_stable`); a clipped first read takes up to two more points
+            assert!(!st.fell_back && st.reads <= 16, "{:?}", st);
+        }
+    }
+
+    #[test]
+    fn fast_entry_matches_with_a_good_table() {
+        let Some((cal, _)) = unit_cal() else { return };
+        for (slope, zero, g) in [(25.0, 31000.0, UP), (-25.0, 33000.0, INV)] {
+            let old = old_entry(model(slope, zero), &cal, g).unwrap();
+            let guess = Guess { zero: zero as i32, slope };
+            let (e, st) = fast_entry(&mut model(slope, zero), &cal, g, Some(guess)).unwrap();
+            same(&e, &old);
+            assert!(!st.fell_back && st.reads <= 8, "{:?}", st);
+        }
+    }
+
+    #[test]
+    fn fast_entry_survives_a_wrong_guess() {
+        let Some((cal, _)) = unit_cal() else { return };
+        let old = old_entry(model(25.0, 31000.0), &cal, UP).unwrap();
+        for guess in [Guess { zero: 34000, slope: 17.5 }, Guess { zero: 31000, slope: -25.0 }] {
+            let (e, _) = fast_entry(&mut model(25.0, 31000.0), &cal, UP, Some(guess)).unwrap();
+            same(&e, &old);
+        }
+    }
+
+    #[test]
+    fn fast_entry_finds_a_steep_path_from_clipped_probes() {
+        let Some((cal, _)) = unit_cal() else { return };
+        let old = old_entry(model(250.0, 30500.0), &cal, UP).unwrap();
+        let (e, _) = fast_entry(&mut model(250.0, 30500.0), &cal, UP, None).unwrap();
+        assert!((e.zero - old.zero).abs() <= 1 && (e.zero - 30500).abs() <= 1, "zero {} old {}", e.zero, old.zero);
+    }
+
+    #[test]
+    fn fast_entry_falls_back_on_a_bent_path() {
+        let Some((cal, _)) = unit_cal() else { return };
+        let bent = || {
+            let mut m = model(25.0, 31000.0);
+            // 0.01 is too bent for the old search itself; 0.002 is 7 % off the line at the targets
+            m.bend = 0.002;
+            m
+        };
+        let old = old_entry(bent(), &cal, UP).unwrap();
+        let (e, st) = fast_entry(&mut bent(), &cal, UP, None).unwrap();
+        assert!(st.fell_back, "{:?}", st);
+        assert_eq!(e, old);
+    }
+
+    #[test]
+    fn fast_entry_with_short_waits_on_a_slow_path_never_keeps_a_wrong_zero() {
+        let Some((cal, _)) = unit_cal() else { return };
+        let slow = || {
+            let mut m = model(25.0, 31000.0);
+            m.lag = 0.5;
+            m
+        };
+        let old = old_entry(slow(), &cal, UP).unwrap();
+        let (e, st) = fast_entry(&mut slow(), &cal, UP, None).unwrap();
+        assert!(st.fell_back || (e.zero - old.zero).abs() <= 1, "zero {} old {} {:?}", e.zero, old.zero, st);
+    }
+
+    #[test]
+    fn fast_entry_keeps_the_closer_end_outside_the_window() {
+        let Some((cal, _)) = unit_cal() else { return };
+        // ADC 55268 lies at DAC 41252, outside 20000..40000
+        let old = old_entry(model(10.0, 39000.0), &cal, UP);
+        let new = fast_entry(&mut model(10.0, 39000.0), &cal, UP, None).map(|(e, _)| e);
+        match (new, old) {
+            (Some(n), Some(o)) => same(&n, &o),
+            (n, o) => assert_eq!(n, o),
+        }
+    }
+
+    #[test]
+    fn line_fit_ignores_clipped_points() {
+        let (s, b) = line_fit(&[(20000, 0.0), (30000, 30000.0), (31000, 31000.0), (40000, 65535.0)]).unwrap();
+        assert!((s - 1.0).abs() < 1e-9 && b.abs() < 1e-6, "{} {}", s, b);
+        assert_eq!(line_fit(&[(20000, 0.0), (30000, 30000.0)]), None);
+    }
+
+    #[test]
+    fn guess_from_table_gives_the_table_slope_and_zero() {
+        let Some((cal, _)) = unit_cal() else { return };
+        let table = entries_of(&cal.block(2, 0));
+        for e in table.iter().take(20) {
+            let lsb = cal.lsb(0, e.g[0] as usize);
+            let gs = guess_from_table(&table, e.g, lsb).unwrap();
+            assert_eq!(gs.zero, e.zero);
+            assert_eq!(gs.slope.signum(), lsb.signum());
+            let cpd = e.scale / (lsb.abs() * 1e9);
+            assert!((gs.slope.abs() - crate::dho::readout::CODES_PER_DIV / cpd).abs() < 1e-9);
+        }
+        assert_eq!(guess_from_table(&table, [9, 9, 9, 9, 9, 9, 9], 1.0), None);
     }
 
     #[test]

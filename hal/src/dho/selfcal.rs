@@ -97,6 +97,8 @@ pub struct EntryStats {
     pub rounds: usize,
     /// the fast entry gave up and measured the old way
     pub fell_back: bool,
+    /// the check the fast entry failed, where it fell back
+    pub why: Option<&'static str>,
 }
 
 /// Bandwidth codes of the four vertical passes (filters S20M, 155 M, 315 M, (3, 3, 7)) -> block groups 0..3.
@@ -955,19 +957,22 @@ pub struct Waits {
     /// waits tau * ln(n / 0.1), at least `dac_ms` (`zero_ms` in the zero refinement), at most 400 ms. The IG 0 paths
     /// settle with about 12-14 ms, IG 1..3 within a few ms (verified on the unit, DHO924S CH1, 2026-12-17)
     pub tau_ms: f64,
+    /// the same for the IG 1..3 paths
+    pub tau1_ms: f64,
 }
 
 impl Waits {
     /// The waits of `vertical_entry`.
-    pub const TODAY: Waits = Waits { config_ms: 1000, dac_ms: 30, zero_ms: 300, tau_ms: 0.0 };
+    pub const TODAY: Waits = Waits { config_ms: 1000, dac_ms: 30, zero_ms: 300, tau_ms: 0.0, tau1_ms: 0.0 };
 
-    /// The wait after a DAC step from code `from` to `to`, at least `min` ms.
-    pub fn after_step(&self, from: i32, to: i32, min: u32) -> u32 {
-        if self.tau_ms <= 0.0 {
+    /// The wait after a DAC step from code `from` to `to` on a path of input gain `ig`, at least `min` ms.
+    pub fn after_step(&self, ig: i32, from: i32, to: i32, min: u32) -> u32 {
+        let tau = if ig == 0 { self.tau_ms } else { self.tau1_ms };
+        if tau <= 0.0 || to == from {
             return min;
         }
-        let n = (to - from).abs().max(1) as f64;
-        (self.tau_ms * (n / 0.1).ln()).clamp(min as f64, 400.0).ceil() as u32
+        let n = (to - from).abs() as f64;
+        (tau * (n / 0.1).ln()).clamp(min as f64, 400.0).ceil() as u32
     }
 }
 
@@ -1034,11 +1039,13 @@ pub fn vertical_entry_fast(
         st.reads = hw.reads;
         r
     };
-    if let Some(e) = got {
-        return Some((e, st));
-    }
+    let why = match got {
+        Ok(e) => return Some((e, st)),
+        Err(why) => why,
+    };
     let (e, old) = vertical_entry_timed(hw, a, cal, g, zero_trims)?;
     st.fell_back = true;
+    st.why = Some(why);
     st.settle_ms += old.settle_ms;
     st.hi_ms += old.hi_ms;
     st.lo_ms += old.lo_ms;
@@ -1048,7 +1055,7 @@ pub fn vertical_entry_fast(
     Some((e, st))
 }
 
-/// The fast entry; `None` where a check fails.
+/// The fast entry; the check it failed, where one fails.
 #[allow(clippy::too_many_arguments)] // the entry's inputs and its stats, as `vertical_entry_fast` takes them
 fn fast_try(
     hw: &mut dyn CalHw,
@@ -1059,7 +1066,7 @@ fn fast_try(
     guess: Option<Guess>,
     w: &Waits,
     st: &mut EntryStats,
-) -> Option<Entry> {
+) -> Result<Entry, &'static str> {
     let ch = a.ch;
     let t = hw.now_ms();
     run(hw, a, |a, o| a.set_config(o, cal, g, zero_trims));
@@ -1074,10 +1081,11 @@ fn fast_try(
         _ => -cal.lsb(ch, g[0] as usize).signum(),
     };
     let mut pts = Vec::new();
-    two_points(hw, a, w, guess, if sign == 0.0 { 1.0 } else { sign }, &mut pts)?;
-    let (slope, b) = line_fit(&pts)?;
+    two_points(hw, a, w, g[0], guess, if sign == 0.0 { 1.0 } else { sign }, &mut pts)
+        .ok_or("no two reads on the line")?;
+    let (slope, b) = line_fit(&pts).ok_or("no line")?;
     if slope.abs() < 1e-6 {
-        return None;
+        return Err("flat line");
     }
     let tol = (0.6 * slope.abs()).max(16.0);
     // the code for `target`: a read already near it, else the line's code, read, with up to two corrections; a code
@@ -1091,28 +1099,28 @@ fn fast_try(
             return Some(p);
         }
         let mut c = inside(((target - b) / slope).round() as i32);
-        let mut m = probe(hw, a, w, pts, c)?;
+        let mut m = probe(hw, a, w, g[0], pts, c)?;
         for _ in 0..2 {
             if (m - target).abs() <= tol || ((c == WINDOW.0 || c == WINDOW.1) && !clipped(m)) {
                 return Some((c, m));
             }
             c = inside(c - ((m - target) / slope).round() as i32);
-            m = probe(hw, a, w, pts, c)?;
+            m = probe(hw, a, w, g[0], pts, c)?;
         }
         ((m - target).abs() <= tol).then_some((c, m))
     };
-    let (c_hi, a_hi) = hit(hw, a, &mut pts, ADC_HI)?;
+    let (c_hi, a_hi) = hit(hw, a, &mut pts, ADC_HI).ok_or("ADC 55268 not reached")?;
     let t1 = hw.now_ms();
     st.hi_ms = t1 - t;
-    let (c_lo, a_lo) = hit(hw, a, &mut pts, ADC_LO)?;
+    let (c_lo, a_lo) = hit(hw, a, &mut pts, ADC_LO).ok_or("ADC 10268 not reached")?;
     st.lo_ms = hw.now_ms() - t1;
     if c_hi == c_lo || (a_hi - a_lo).abs() < 1.0 {
-        return None;
+        return Err("the two targets at one code");
     }
     // the two final reads must lie on the line the probes gave
     let s2 = (a_hi - a_lo) / (c_hi - c_lo) as f64;
     if (s2 / slope - 1.0).abs() > 0.05 {
-        return None;
+        return Err("the targets off the probes' line");
     }
     let cpd = (c_hi - c_lo) as f64 / ((a_hi - a_lo) / crate::dho::readout::CODES_PER_DIV);
     let scale = (cal.lsb(ch, g[0] as usize) * cpd).abs() * 1e9;
@@ -1121,22 +1129,22 @@ fn fast_try(
     for _ in 0..2 {
         let from = a.reg(0x28) as i32;
         run(hw, a, |a, o| a.set_dac(o, zero));
-        hw.sleep_ms(w.after_step(from, zero, w.zero_ms));
-        let m = mean_stable(hw, ch)?;
+        hw.sleep_ms(w.after_step(g[0], from, zero, w.zero_ms));
+        let m = mean_stable(hw, ch).ok_or("no ADC read")?;
         if (m - ADC_ZERO).abs() <= (0.6 * s2.abs()).max(8.0) {
             st.zero_ms = hw.now_ms() - t;
-            return Some(Entry { g, scale, zero });
+            return Ok(Entry { g, scale, zero });
         }
         zero -= ((m - ADC_ZERO) / s2).round() as i32;
     }
-    None
+    Err("zero not reached in 2 steps")
 }
 
 /// Sets the offset DAC to `c`, waits, reads the stable mean and keeps the point.
-fn probe(hw: &mut dyn CalHw, a: &mut Afe, w: &Waits, pts: &mut Vec<(i32, f64)>, c: i32) -> Option<f64> {
+fn probe(hw: &mut dyn CalHw, a: &mut Afe, w: &Waits, ig: i32, pts: &mut Vec<(i32, f64)>, c: i32) -> Option<f64> {
     let (ch, from) = (a.ch, a.reg(0x28) as i32);
     run(hw, a, |a, o| a.set_dac(o, c));
-    hw.sleep_ms(w.after_step(from, c, w.dac_ms));
+    hw.sleep_ms(w.after_step(ig, from, c, w.dac_ms));
     let m = mean_stable(hw, ch)?;
     pts.push((c, m));
     Some(m)
@@ -1150,6 +1158,7 @@ fn two_points(
     hw: &mut dyn CalHw,
     a: &mut Afe,
     w: &Waits,
+    ig: i32,
     guess: Option<Guess>,
     mut sign: f64,
     pts: &mut Vec<(i32, f64)>,
@@ -1160,13 +1169,13 @@ fn two_points(
         Some(gs) if gs.slope.abs() > 1e-6 => {
             let at = |target: f64| inside(gs.zero + ((target - ADC_ZERO) / gs.slope).round() as i32);
             let (p, q) = (at(ADC_HI), at(ADC_LO));
-            probe(hw, a, w, pts, p)?;
+            probe(hw, a, w, ig, pts, p)?;
             if q != p {
-                probe(hw, a, w, pts, q)?;
+                probe(hw, a, w, ig, pts, q)?;
             }
         }
         _ => {
-            probe(hw, a, w, pts, 30000)?;
+            probe(hw, a, w, ig, pts, 30000)?;
         }
     }
     let (mut step, mut turned) = (200, false);
@@ -1218,7 +1227,7 @@ fn two_points(
                 edge
             }
         };
-        probe(hw, a, w, pts, next)?;
+        probe(hw, a, w, ig, pts, next)?;
     }
     None
 }
@@ -1711,7 +1720,7 @@ mod tests {
         assert!(s.reads >= 20 && s.rounds == 1 && !s.fell_back, "{:?}", s);
     }
 
-    const W: Waits = Waits { config_ms: 200, dac_ms: 5, zero_ms: 5, tau_ms: 15.0 };
+    const W: Waits = Waits { config_ms: 200, dac_ms: 5, zero_ms: 5, tau_ms: 15.0, tau1_ms: 3.0 };
     const IG0: [i32; 7] = [0, 1, 2, 1, 0, 2, 1];
     const IG1: [i32; 7] = [1, 2, 2, 3, 0, 3, 0];
 
@@ -1752,7 +1761,7 @@ mod tests {
             let guess = Guess { zero: zero as i32, slope };
             let (e, st) = fast_entry(&mut model(slope, zero), &cal, g, Some(guess)).unwrap();
             same(&e, &old);
-            assert!(!st.fell_back && st.reads <= 8, "{:?}", st);
+            assert!(!st.fell_back && st.reads <= 8 && st.why.is_none(), "{:?}", st);
         }
     }
 
@@ -1793,7 +1802,7 @@ mod tests {
         };
         let old = old_entry(bent(), &cal, IG0).unwrap();
         let (e, st) = fast_entry(&mut bent(), &cal, IG0, None).unwrap();
-        assert!(st.fell_back, "{:?}", st);
+        assert!(st.fell_back && st.why.is_some(), "{:?}", st);
         assert_eq!(e, old);
     }
 
@@ -1929,6 +1938,16 @@ mod tests {
         let r = run_all_fast(&mut hw, &cal, None, &[0], false, &W, &mut |_, _, _| {});
         assert_eq!(r.err(), Some("cancelled".to_string()));
         assert!(hw.m.reads < 200, "stopped soon after the cancel: {} reads", hw.m.reads);
+    }
+
+    #[test]
+    fn the_wait_after_a_step_follows_the_path() {
+        let w = Waits { config_ms: 300, dac_ms: 5, zero_ms: 5, tau_ms: 15.0, tau1_ms: 3.0 };
+        // IG 0: 15 * ln(4000 / 0.1) = 159 ms; IG 1..3: 3 * ln(40000) = 32 ms; no step: the minimum
+        assert_eq!((w.after_step(0, 30000, 34000, 5), w.after_step(1, 30000, 34000, 5)), (159, 32));
+        assert_eq!(w.after_step(2, 30000, 30000, 5), 5);
+        assert_eq!(w.after_step(0, 20000, 40000, 5), 184);
+        assert_eq!(Waits::TODAY.after_step(0, 20000, 40000, 30), 30);
     }
 
     #[test]

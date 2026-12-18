@@ -141,7 +141,7 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
     }
 }
 
-/// The waits of `compare`: `Waits::TODAY` with each of --config-ms, --dac-ms, --zero-ms, --tau-ms that is given.
+/// The waits of `compare`: `Waits::TODAY` with each of --config-ms, --dac-ms, --zero-ms, --tau-ms, --tau1-ms given.
 fn waits(a: &[String]) -> Result<oos_hal::dho::selfcal::Waits, String> {
     let mut w = oos_hal::dho::selfcal::Waits::TODAY;
     for (k, f) in [("--config-ms", &mut w.config_ms), ("--dac-ms", &mut w.dac_ms), ("--zero-ms", &mut w.zero_ms)] {
@@ -149,8 +149,10 @@ fn waits(a: &[String]) -> Result<oos_hal::dho::selfcal::Waits, String> {
             *f = v.parse().map_err(|e| format!("{k}: {e}"))?;
         }
     }
-    if let Some(v) = opt(a, "--tau-ms") {
-        w.tau_ms = v.parse().map_err(|e| format!("--tau-ms: {e}"))?;
+    for (k, f) in [("--tau-ms", &mut w.tau_ms), ("--tau1-ms", &mut w.tau1_ms)] {
+        if let Some(v) = opt(a, k) {
+            *f = v.parse().map_err(|e| format!("{k}: {e}"))?;
+        }
     }
     Ok(w)
 }
@@ -516,7 +518,7 @@ fn selfcal_compare(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe) -> Result<(), Str
             continue;
         };
         println!(
-            "R {} old {:.0} {} {:.0} {} new {:.0} {} {:.0} {} fell_back {} dscale_pct {:.3} dzero {} dzero_div {:.4}",
+            "R {} old {:.0} {} {:.0} {} new {:.0} {} {:.0} {} fell_back {} dscale_pct {:.3} dzero {} dzero_div {:.4} why {}",
             csv(g),
             o.scale,
             o.zero,
@@ -530,7 +532,8 @@ fn selfcal_compare(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe) -> Result<(), Str
             (n.scale / o.scale - 1.0) * 100.0,
             n.zero - o.zero,
             // DAC codes per division: the entry's scale over the LSB of its input-gain path
-            (n.zero - o.zero) as f64 / (o.scale / (cal.lsb(ch, g[0] as usize).abs() * 1e9))
+            (n.zero - o.zero) as f64 / (o.scale / (cal.lsb(ch, g[0] as usize).abs() * 1e9)),
+            ns.why.unwrap_or("-")
         );
     }
     Ok(())
@@ -546,8 +549,8 @@ mod tests {
         use oos_hal::dho::selfcal::Waits;
         let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
         assert_eq!(super::waits(&a("compare --ch 1")).unwrap(), Waits::TODAY);
-        let w = super::waits(&a("compare --dac-ms 5 --zero-ms 50 --tau-ms 15")).unwrap();
-        assert_eq!(w, Waits { config_ms: 1000, dac_ms: 5, zero_ms: 50, tau_ms: 15.0 });
+        let w = super::waits(&a("compare --dac-ms 5 --zero-ms 50 --tau-ms 15 --tau1-ms 3")).unwrap();
+        assert_eq!(w, Waits { config_ms: 1000, dac_ms: 5, zero_ms: 50, tau_ms: 15.0, tau1_ms: 3.0 });
         assert!(super::waits(&a("compare --tau-ms x")).is_err());
         assert!(super::waits(&a("compare --config-ms x")).is_err());
     }

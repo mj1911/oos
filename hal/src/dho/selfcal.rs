@@ -951,11 +951,24 @@ pub struct Waits {
     pub config_ms: u32,
     pub dac_ms: u32,
     pub zero_ms: u32,
+    /// the time constant of the offset DAC's step (ms; 0: the fixed waits above): after a step of n codes the entry
+    /// waits tau * ln(n / 0.1), at least `dac_ms` (`zero_ms` in the zero refinement), at most 400 ms. The IG 0 paths
+    /// settle with about 12-14 ms, IG 1..3 within a few ms (verified on the unit, DHO924S CH1, 2026-12-17)
+    pub tau_ms: f64,
 }
 
 impl Waits {
     /// The waits of `vertical_entry`.
-    pub const TODAY: Waits = Waits { config_ms: 1000, dac_ms: 30, zero_ms: 300 };
+    pub const TODAY: Waits = Waits { config_ms: 1000, dac_ms: 30, zero_ms: 300, tau_ms: 0.0 };
+
+    /// The wait after a DAC step from code `from` to `to`, at least `min` ms.
+    pub fn after_step(&self, from: i32, to: i32, min: u32) -> u32 {
+        if self.tau_ms <= 0.0 {
+            return min;
+        }
+        let n = (to - from).abs().max(1) as f64;
+        (self.tau_ms * (n / 0.1).ln()).clamp(min as f64, 400.0).ceil() as u32
+    }
 }
 
 /// What a configuration's line is expected to be: the DAC code for ADC 32752 and the ADC codes per DAC code (signed).
@@ -975,14 +988,15 @@ fn clipped(m: f64) -> bool {
 }
 
 /// The guess of configuration `g` from a table of entries: its zero code, and its slope from the scale and the LSB of
-/// its input-gain path, with the sign of `lsb` (self-cal.md 2.2: the attenuated paths invert) [A].
+/// its input-gain path, against the sign of `lsb`: the ADC code falls with the DAC code where the LSB is positive (the
+/// IG 0 paths) and rises where it is negative (verified on the unit, DHO924S CH1, 2026-12-17).
 pub fn guess_from_table(table: &[Entry], g: [i32; 7], lsb: f64) -> Option<Guess> {
     let e = table.iter().find(|e| e.g == g)?;
     if e.scale <= 0.0 || lsb == 0.0 {
         return None;
     }
     let cpd = e.scale / (lsb.abs() * 1e9);
-    Some(Guess { zero: e.zero, slope: crate::dho::readout::CODES_PER_DIV / cpd * lsb.signum() })
+    Some(Guess { zero: e.zero, slope: -crate::dho::readout::CODES_PER_DIV / cpd * lsb.signum() })
 }
 
 /// Least-squares line (slope, ADC at DAC 0) through the points that are not clipped; `None` without two such points at
@@ -1053,10 +1067,11 @@ fn fast_try(
     st.settle_ms = hw.now_ms() - t;
     let inside = |c: i32| c.clamp(WINDOW.0, WINDOW.1);
     let t = hw.now_ms();
-    // which way the ADC rises with the DAC code: the guess's, else the input-gain path's (self-cal.md 2.2) [A]
+    // which way the ADC moves with the DAC code: the guess's, else against the sign of the path's LSB (as
+    // `guess_from_table`, verified on the unit)
     let sign = match guess {
         Some(gs) if gs.slope != 0.0 => gs.slope.signum(),
-        _ => cal.lsb(ch, g[0] as usize).signum(),
+        _ => -cal.lsb(ch, g[0] as usize).signum(),
     };
     let mut pts = Vec::new();
     two_points(hw, a, w, guess, if sign == 0.0 { 1.0 } else { sign }, &mut pts)?;
@@ -1104,8 +1119,9 @@ fn fast_try(
     let mut zero = c_hi - ((a_hi - ADC_ZERO) * (c_hi - c_lo) as f64 / (a_hi - a_lo)).trunc() as i32;
     let t = hw.now_ms();
     for _ in 0..2 {
+        let from = a.reg(0x28) as i32;
         run(hw, a, |a, o| a.set_dac(o, zero));
-        hw.sleep_ms(w.zero_ms);
+        hw.sleep_ms(w.after_step(from, zero, w.zero_ms));
         let m = mean_stable(hw, ch)?;
         if (m - ADC_ZERO).abs() <= (0.6 * s2.abs()).max(8.0) {
             st.zero_ms = hw.now_ms() - t;
@@ -1118,9 +1134,9 @@ fn fast_try(
 
 /// Sets the offset DAC to `c`, waits, reads the stable mean and keeps the point.
 fn probe(hw: &mut dyn CalHw, a: &mut Afe, w: &Waits, pts: &mut Vec<(i32, f64)>, c: i32) -> Option<f64> {
-    let ch = a.ch;
+    let (ch, from) = (a.ch, a.reg(0x28) as i32);
     run(hw, a, |a, o| a.set_dac(o, c));
-    hw.sleep_ms(w.dac_ms);
+    hw.sleep_ms(w.after_step(from, c, w.dac_ms));
     let m = mean_stable(hw, ch)?;
     pts.push((c, m));
     Some(m)
@@ -1526,6 +1542,13 @@ mod tests {
         lag: f64,
         prev_dac: f64,
         fresh: bool,
+        /// a DAC that settles exponentially with this time constant (ms, 0: at once), on the model's clock
+        tau: f64,
+        /// the model's clock (ms): sleeps, and 10 ms per read (the measure unit)
+        t: f64,
+        /// the DAC code the path showed at the last DAC write, and when that was
+        from_dac: f64,
+        t_dac: f64,
     }
 
     impl Model {
@@ -1545,7 +1568,20 @@ mod tests {
                 lag: 0.0,
                 prev_dac: 0.0,
                 fresh: false,
+                tau: 0.0,
+                t: 0.0,
+                from_dac: 0.0,
+                t_dac: 0.0,
             }
+        }
+
+        /// The DAC code the path shows now: the code written, reached exponentially with `tau`.
+        fn dac_now(&self) -> f64 {
+            let to = self.regs[0x28] as f64;
+            if self.tau <= 0.0 {
+                return to;
+            }
+            to + (self.from_dac - to) * (-(self.t - self.t_dac) / self.tau).exp()
         }
         /// The search index the last trim write stands for.
         fn index(&self) -> i32 {
@@ -1573,6 +1609,8 @@ mod tests {
             for op in ops {
                 if let Op::Afe { reg, val, .. } = *op {
                     if reg == 0x28 {
+                        self.from_dac = self.dac_now();
+                        self.t_dac = self.t;
                         self.prev_dac = self.regs[0x28] as f64;
                         self.fresh = true;
                     }
@@ -1594,7 +1632,8 @@ mod tests {
         }
         fn adc_mean(&mut self, _ch: usize) -> Option<f64> {
             self.reads += 1;
-            let mut d = self.regs[0x28] as f64;
+            self.t += 10.0;
+            let mut d = self.dac_now();
             if self.fresh {
                 d -= self.lag * (d - self.prev_dac);
                 self.fresh = false;
@@ -1602,7 +1641,12 @@ mod tests {
             let x = d - self.zero;
             Some((ADC_ZERO + self.slope * x + self.bend * x * x).clamp(0.0, 65535.0))
         }
-        fn sleep_ms(&mut self, _ms: u32) {}
+        fn sleep_ms(&mut self, ms: u32) {
+            self.t += ms as f64;
+        }
+        fn now_ms(&mut self) -> f64 {
+            self.t
+        }
         fn configure(&mut self, ch: usize, _bw: u32) -> Result<Afe, String> {
             Ok(Afe::new(ch))
         }
@@ -1667,9 +1711,9 @@ mod tests {
         assert!(s.reads >= 20 && s.rounds == 1 && !s.fell_back, "{:?}", s);
     }
 
-    const W: Waits = Waits { config_ms: 200, dac_ms: 5, zero_ms: 50 };
-    const UP: [i32; 7] = [0, 1, 2, 1, 0, 2, 1];
-    const INV: [i32; 7] = [1, 2, 2, 3, 0, 3, 0];
+    const W: Waits = Waits { config_ms: 200, dac_ms: 5, zero_ms: 5, tau_ms: 15.0 };
+    const IG0: [i32; 7] = [0, 1, 2, 1, 0, 2, 1];
+    const IG1: [i32; 7] = [1, 2, 2, 3, 0, 3, 0];
 
     fn model(slope: f64, zero: f64) -> Model {
         Model::new(slope, zero)
@@ -1691,7 +1735,7 @@ mod tests {
     #[test]
     fn fast_entry_matches_the_old_one_without_a_table() {
         let Some((cal, _)) = unit_cal() else { return };
-        for (slope, zero, g) in [(25.0, 31000.0, UP), (-25.0, 33000.0, INV)] {
+        for (slope, zero, g) in [(-25.0, 31000.0, IG0), (25.0, 33000.0, IG1)] {
             let old = old_entry(model(slope, zero), &cal, g).unwrap();
             let (e, st) = fast_entry(&mut model(slope, zero), &cal, g, None).unwrap();
             same(&e, &old);
@@ -1703,7 +1747,7 @@ mod tests {
     #[test]
     fn fast_entry_matches_with_a_good_table() {
         let Some((cal, _)) = unit_cal() else { return };
-        for (slope, zero, g) in [(25.0, 31000.0, UP), (-25.0, 33000.0, INV)] {
+        for (slope, zero, g) in [(-25.0, 31000.0, IG0), (25.0, 33000.0, IG1)] {
             let old = old_entry(model(slope, zero), &cal, g).unwrap();
             let guess = Guess { zero: zero as i32, slope };
             let (e, st) = fast_entry(&mut model(slope, zero), &cal, g, Some(guess)).unwrap();
@@ -1715,16 +1759,16 @@ mod tests {
     #[test]
     fn fast_entry_survives_a_wrong_guess() {
         let Some((cal, _)) = unit_cal() else { return };
-        let old = old_entry(model(25.0, 31000.0), &cal, UP).unwrap();
+        let old = old_entry(model(-25.0, 31000.0), &cal, IG0).unwrap();
         // the last one: both probes clip on one rail and the search starts the wrong way (2026-12-17, the table's
         // inverting paths against a model that rises everywhere)
         let wrong = [
-            Guess { zero: 34000, slope: 17.5 },
-            Guess { zero: 31000, slope: -25.0 },
-            Guess { zero: 32875, slope: -41.0 },
+            Guess { zero: 34000, slope: -17.5 },
+            Guess { zero: 31000, slope: 25.0 },
+            Guess { zero: 32875, slope: 41.0 },
         ];
         for guess in wrong {
-            let (e, st) = fast_entry(&mut model(25.0, 31000.0), &cal, UP, Some(guess)).unwrap();
+            let (e, st) = fast_entry(&mut model(-25.0, 31000.0), &cal, IG0, Some(guess)).unwrap();
             same(&e, &old);
             assert!(!st.fell_back, "{:?} {:?}", guess, st);
         }
@@ -1733,8 +1777,8 @@ mod tests {
     #[test]
     fn fast_entry_finds_a_steep_path_from_clipped_probes() {
         let Some((cal, _)) = unit_cal() else { return };
-        let old = old_entry(model(250.0, 30500.0), &cal, UP).unwrap();
-        let (e, _) = fast_entry(&mut model(250.0, 30500.0), &cal, UP, None).unwrap();
+        let old = old_entry(model(-250.0, 30500.0), &cal, IG0).unwrap();
+        let (e, _) = fast_entry(&mut model(-250.0, 30500.0), &cal, IG0, None).unwrap();
         assert!((e.zero - old.zero).abs() <= 1 && (e.zero - 30500).abs() <= 1, "zero {} old {}", e.zero, old.zero);
     }
 
@@ -1742,13 +1786,13 @@ mod tests {
     fn fast_entry_falls_back_on_a_bent_path() {
         let Some((cal, _)) = unit_cal() else { return };
         let bent = || {
-            let mut m = model(25.0, 31000.0);
+            let mut m = model(-25.0, 31000.0);
             // 0.01 is too bent for the old search itself; 0.002 is 7 % off the line at the targets
             m.bend = 0.002;
             m
         };
-        let old = old_entry(bent(), &cal, UP).unwrap();
-        let (e, st) = fast_entry(&mut bent(), &cal, UP, None).unwrap();
+        let old = old_entry(bent(), &cal, IG0).unwrap();
+        let (e, st) = fast_entry(&mut bent(), &cal, IG0, None).unwrap();
         assert!(st.fell_back, "{:?}", st);
         assert_eq!(e, old);
     }
@@ -1757,21 +1801,39 @@ mod tests {
     fn fast_entry_with_short_waits_on_a_slow_path_never_keeps_a_wrong_zero() {
         let Some((cal, _)) = unit_cal() else { return };
         let slow = || {
-            let mut m = model(25.0, 31000.0);
+            let mut m = model(-25.0, 31000.0);
             m.lag = 0.5;
             m
         };
-        let old = old_entry(slow(), &cal, UP).unwrap();
-        let (e, st) = fast_entry(&mut slow(), &cal, UP, None).unwrap();
+        let old = old_entry(slow(), &cal, IG0).unwrap();
+        let (e, st) = fast_entry(&mut slow(), &cal, IG0, None).unwrap();
         assert!(st.fell_back || (e.zero - old.zero).abs() <= 1, "zero {} old {} {:?}", e.zero, old.zero, st);
+    }
+
+    #[test]
+    fn fast_entry_waits_for_a_slow_dac() {
+        let Some((cal, _)) = unit_cal() else { return };
+        // an IG 0 path as configuration 0,1,2,1,0,2,0 on the unit (2026-12-17): slope -11.4, the DAC settles with
+        // about 13 ms; short waits after a write, a good table
+        let slow = || {
+            let mut m = model(-11.4, 32820.0);
+            m.tau = 13.0;
+            m
+        };
+        let guess = Guess { zero: 32820, slope: -11.4 };
+        let (e, st) = fast_entry(&mut slow(), &cal, IG0, Some(guess)).unwrap();
+        let want = (cal.lsb(0, 0) * crate::dho::readout::CODES_PER_DIV / 11.4).abs() * 1e9;
+        assert!(!st.fell_back, "{:?}", st);
+        assert!((e.zero - 32820).abs() <= 1, "zero {} {:?}", e.zero, st);
+        assert!((e.scale / want - 1.0).abs() < 2e-3, "scale {} want {} {:?}", e.scale, want, st);
     }
 
     #[test]
     fn fast_entry_keeps_the_closer_end_outside_the_window() {
         let Some((cal, _)) = unit_cal() else { return };
-        // ADC 55268 lies at DAC 41252, outside 20000..40000
-        let old = old_entry(model(10.0, 39000.0), &cal, UP);
-        let new = fast_entry(&mut model(10.0, 39000.0), &cal, UP, None).map(|(e, _)| e);
+        // ADC 10268 lies at DAC 41248, outside 20000..40000
+        let old = old_entry(model(-10.0, 39000.0), &cal, IG0);
+        let new = fast_entry(&mut model(-10.0, 39000.0), &cal, IG0, None).map(|(e, _)| e);
         match (new, old) {
             (Some(n), Some(o)) => same(&n, &o),
             (n, o) => assert_eq!(n, o),
@@ -1787,7 +1849,7 @@ mod tests {
         let Some((cal, _)) = unit_cal() else { return };
         let mut m = model(25.0, 31000.0);
         let guess = Guess { zero: 31000, slope: 25.0 };
-        let c = record_curve(&mut m, &mut Afe::new(0), &cal, UP, &cal.zero_trims(0), INV, guess).unwrap();
+        let c = record_curve(&mut m, &mut Afe::new(0), &cal, IG0, &cal.zero_trims(0), IG1, guess).unwrap();
         assert_eq!(c.stat.len(), 41);
         assert_eq!((c.stat[0].0, c.stat[40].0), (20000, 40000));
         for &(code, mean) in &c.stat {
@@ -1808,7 +1870,7 @@ mod tests {
         let mut m = model(25.0, 31000.0);
         m.lag = 0.5;
         let guess = Guess { zero: 31000, slope: 25.0 };
-        let c = record_curve(&mut m, &mut Afe::new(0), &cal, UP, &cal.zero_trims(0), INV, guess).unwrap();
+        let c = record_curve(&mut m, &mut Afe::new(0), &cal, IG0, &cal.zero_trims(0), IG1, guess).unwrap();
         // one read right after the step shows the lag; a stable mean would hide it
         let half = on_line(25.0, 31000.0, 31001);
         assert!(c.delays.iter().all(|d| (d.1 - half).abs() < 1.0), "{:?}", c.delays);
@@ -1880,11 +1942,13 @@ mod tests {
     fn guess_from_table_gives_the_table_slope_and_zero() {
         let Some((cal, _)) = unit_cal() else { return };
         let table = entries_of(&cal.block(2, 0));
-        for e in table.iter().take(20) {
+        for e in &table {
             let lsb = cal.lsb(0, e.g[0] as usize);
             let gs = guess_from_table(&table, e.g, lsb).unwrap();
             assert_eq!(gs.zero, e.zero);
-            assert_eq!(gs.slope.signum(), lsb.signum());
+            // verified on the unit (DHO924S CH1, 2026-12-17, 10 configurations): the ADC code falls with the DAC
+            // code on the IG 0 paths and rises on IG 1..3
+            assert_eq!(gs.slope < 0.0, e.g[0] == 0, "{:?} lsb {}", e.g, lsb);
             let cpd = e.scale / (lsb.abs() * 1e9);
             assert!((gs.slope.abs() - crate::dho::readout::CODES_PER_DIV / cpd).abs() < 1e-9);
         }

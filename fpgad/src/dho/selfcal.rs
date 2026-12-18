@@ -317,6 +317,12 @@ fn selfcal_all(
             r.worst * 100.0,
             t0.elapsed().as_secs_f64()
         );
+        // (prototype) every entry of the rebuilt blocks, for the comparison of two runs on the host
+        for (var, c, nb) in &r.blocks {
+            for e in sc::entries_of(nb) {
+                println!("B {} {} {} {:.0} {}", var, c + 1, csv(&e.g), e.scale, e.zero);
+            }
+        }
         if has("--save") {
             println!("  published {}", sc::save(&r, rigol, x.sel.selected)?);
         }
@@ -405,7 +411,7 @@ fn selfcal_vertical(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::I
         };
         if has("--timing") {
             println!(
-                "T {} scale {:.0} zero {} settle {:.0} hi {:.0} lo {:.0} zero_ms {:.0} reads {} rounds {}",
+                "T {} scale {:.0} zero {} settle {:.0} hi {:.0} lo {:.0} zero_ms {:.0} reads {} rounds {} cpd {:.1}",
                 g.map(|x| x.to_string()).join(","),
                 e.scale,
                 e.zero,
@@ -414,7 +420,8 @@ fn selfcal_vertical(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::I
                 st.lo_ms,
                 st.zero_ms,
                 st.reads,
-                st.rounds
+                st.rounds,
+                e.scale / (cal.lsb(ch, g[0] as usize).abs() * 1e9)
             );
         }
         let t = entries.iter().find(|x| x.g == *g);
@@ -506,7 +513,7 @@ fn selfcal_compare(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe) -> Result<(), Str
             continue;
         };
         println!(
-            "R {} old {:.0} {} {:.0} {} new {:.0} {} {:.0} {} fell_back {} dscale_pct {:.3} dzero {}",
+            "R {} old {:.0} {} {:.0} {} new {:.0} {} {:.0} {} fell_back {} dscale_pct {:.3} dzero {} dzero_div {:.4}",
             csv(g),
             o.scale,
             o.zero,
@@ -518,7 +525,9 @@ fn selfcal_compare(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe) -> Result<(), Str
             ns.reads,
             ns.fell_back as u8,
             (n.scale / o.scale - 1.0) * 100.0,
-            n.zero - o.zero
+            n.zero - o.zero,
+            // DAC codes per division: the entry's scale over the LSB of its input-gain path
+            (n.zero - o.zero) as f64 / (o.scale / (cal.lsb(ch, g[0] as usize).abs() * 1e9))
         );
     }
     Ok(())

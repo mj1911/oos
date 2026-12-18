@@ -32,11 +32,13 @@
 //!                                          --scan: scan bit instead of roll, logs 0x1204 / 0x40d0, restarts after done
 //!   oos-fpgad selfcal entry|zero|vertical|all [--adc] --ch N [--var 0..3] [--tuple ig,vga,att,sga,sgar,mux,muxr] [--limit n]
 //!                                          [--execute] [--save]
-//!     (prototype) vertical --timing: one line per configuration with the time of each stage
 //!                                          self-calibration (docs/protocols/self-cal.md), inputs open: `entry` measures one
 //!                                          gain configuration and compares it with the table, `zero` the AFE zero trims,
 //!                                          `vertical` one bandwidth block; --save publishes a new set in /oos/cal only
 //!                                          (never /rigol; self-cal.md 7.3; OOS_CAL_PUBLISH_PAUSE=<step> waits 120 s there)
+//!     (prototype) vertical --timing: one line per configuration with the time of each stage;
+//!     curve: per configuration S (DAC window), C (settle after the switch), D (DAC delays), N (noise) lines;
+//!     compare [--no-table] [--config-ms X --dac-ms Y --zero-ms Z]: the old and the predicting entry, R lines
 //!   oos-fpgad afg sine|square|ramp|pulse|noise|dc --freq 1000 --ampl 1 [--offset 0] [--duty 50] [--symmetry 50]
 //!                 [--edge s] [--mod am|fm|pm --mod-rate Hz --depth % --dev Hz|deg --mod-shape sine|square|triangle|up|down]
 //!                 [--execute] | afg off [--execute]

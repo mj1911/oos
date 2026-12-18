@@ -1170,6 +1170,75 @@ fn two_points(
     None
 }
 
+/// The delays after a DAC step at which `record_curve` reads once (ms).
+pub const CURVE_DELAYS: [u32; 7] = [0, 5, 10, 20, 30, 50, 100];
+
+/// What one configuration's path does on the unit (prototype measurement of the self-cal speed-up).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Curve {
+    /// the stable mean every 500 codes of the DAC window
+    pub stat: Vec<(i32, f64)>,
+    /// (ms after the configuration was set, mean) at the table's zero code, for 2 s after switching from another one
+    pub settle: Vec<(f64, f64)>,
+    /// the DAC step of `delays`: from the code for ADC 10268 to the code for ADC 55268, as the search makes it
+    pub step: (i32, i32),
+    /// (delay, one mean read that long after the step), each delay its own step from the same start
+    pub delays: Vec<(u32, f64)>,
+    /// mean and standard deviation of 20 reads at the zero code
+    pub noise: (f64, f64),
+}
+
+/// Records configuration `g`'s curve (`Curve`), switching to it from configuration `from`; `guess` (from the table)
+/// gives the zero code and the step.
+pub fn record_curve(
+    hw: &mut dyn CalHw,
+    a: &mut Afe,
+    cal: &Cal,
+    g: [i32; 7],
+    zero_trims: &[i32; 20],
+    from: [i32; 7],
+    guess: Guess,
+) -> Option<Curve> {
+    let ch = a.ch;
+    let mut c = Curve::default();
+    let inside = |x: i32| x.clamp(WINDOW.0, WINDOW.1);
+    // settle: from the other configuration, at this one's zero code
+    run(hw, a, |a, o| a.set_config(o, cal, from, zero_trims));
+    run(hw, a, |a, o| a.set_dac(o, guess.zero));
+    hw.sleep_ms(1000);
+    let t = hw.now_ms();
+    run(hw, a, |a, o| a.set_config(o, cal, g, zero_trims));
+    for _ in 0..400 {
+        let m = hw.adc_mean(ch)?;
+        let at = hw.now_ms() - t;
+        c.settle.push((at, m));
+        if at >= 2000.0 {
+            break;
+        }
+    }
+    for code in (WINDOW.0..=WINDOW.1).step_by(500) {
+        run(hw, a, |a, o| a.set_dac(o, code));
+        hw.sleep_ms(30);
+        c.stat.push((code, mean_stable(hw, ch)?));
+    }
+    let at = |target: f64| inside(guess.zero + ((target - ADC_ZERO) / guess.slope).round() as i32);
+    c.step = if guess.slope.abs() > 1e-6 { (at(ADC_LO), at(ADC_HI)) } else { (guess.zero - 1500, guess.zero + 1500) };
+    for d in CURVE_DELAYS {
+        run(hw, a, |a, o| a.set_dac(o, c.step.0));
+        hw.sleep_ms(300);
+        mean_stable(hw, ch)?;
+        run(hw, a, |a, o| a.set_dac(o, c.step.1));
+        hw.sleep_ms(d);
+        c.delays.push((d, hw.adc_mean(ch)?));
+    }
+    run(hw, a, |a, o| a.set_dac(o, guess.zero));
+    hw.sleep_ms(300);
+    let n: Vec<f64> = (0..20).map(|_| hw.adc_mean(ch)).collect::<Option<_>>()?;
+    let mean = n.iter().sum::<f64>() / 20.0;
+    c.noise = (mean, (n.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / 19.0).sqrt());
+    Some(c)
+}
+
 /// Every row takes the configuration with the smallest measured scale above the row's key; digital
 /// gain = scale / key, zero = its DAC code. Rows without a candidate keep their record.
 pub fn rebuild_scales(block: &mut [Rec], keys: &[i64], entries: &[Entry]) {
@@ -1662,6 +1731,42 @@ mod tests {
             (Some(n), Some(o)) => same(&n, &o),
             (n, o) => assert_eq!(n, o),
         }
+    }
+
+    fn on_line(slope: f64, zero: f64, c: i32) -> f64 {
+        (ADC_ZERO + slope * (c as f64 - zero)).clamp(0.0, 65535.0)
+    }
+
+    #[test]
+    fn a_curve_reads_the_window_the_settle_the_delays_and_the_noise() {
+        let Some((cal, _)) = unit_cal() else { return };
+        let mut m = model(25.0, 31000.0);
+        let guess = Guess { zero: 31000, slope: 25.0 };
+        let c = record_curve(&mut m, &mut Afe::new(0), &cal, UP, &cal.zero_trims(0), INV, guess).unwrap();
+        assert_eq!(c.stat.len(), 41);
+        assert_eq!((c.stat[0].0, c.stat[40].0), (20000, 40000));
+        for &(code, mean) in &c.stat {
+            assert_eq!(mean, on_line(25.0, 31000.0, code), "code {code}");
+        }
+        assert!(!c.settle.is_empty() && c.settle.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert_eq!(c.settle.last().unwrap().1, ADC_ZERO);
+        // the step the search makes: from the code for ADC 10268 to the code for ADC 55268
+        assert_eq!(c.step, (30101, 31901));
+        assert_eq!(c.delays.iter().map(|d| d.0).collect::<Vec<_>>(), CURVE_DELAYS);
+        assert!(c.delays.iter().all(|d| d.1 == on_line(25.0, 31000.0, 31901)), "{:?}", c.delays);
+        assert_eq!(c.noise, (ADC_ZERO, 0.0));
+    }
+
+    #[test]
+    fn a_curve_reads_once_after_each_delay() {
+        let Some((cal, _)) = unit_cal() else { return };
+        let mut m = model(25.0, 31000.0);
+        m.lag = 0.5;
+        let guess = Guess { zero: 31000, slope: 25.0 };
+        let c = record_curve(&mut m, &mut Afe::new(0), &cal, UP, &cal.zero_trims(0), INV, guess).unwrap();
+        // one read right after the step shows the lag; a stable mean would hide it
+        let half = on_line(25.0, 31000.0, 31001);
+        assert!(c.delays.iter().all(|d| (d.1 - half).abs() < 1.0), "{:?}", c.delays);
     }
 
     #[test]

@@ -141,10 +141,23 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
     }
 }
 
+/// The waits of `compare`: `Waits::TODAY` with each of --config-ms, --dac-ms, --zero-ms that is given.
+fn waits(a: &[String]) -> Result<oos_hal::dho::selfcal::Waits, String> {
+    let mut w = oos_hal::dho::selfcal::Waits::TODAY;
+    for (k, f) in [("--config-ms", &mut w.config_ms), ("--dac-ms", &mut w.dac_ms), ("--zero-ms", &mut w.zero_ms)] {
+        if let Some(v) = opt(a, k) {
+            *f = v.parse().map_err(|e| format!("{k}: {e}"))?;
+        }
+    }
+    Ok(w)
+}
+
 /// The dry run: what `what` would measure on channel `ch` and the table's values, nothing written.
 fn selfcal_dry(what: &str, ch: usize, cal: &afe::Cal, entries: &[oos_hal::dho::selfcal::Entry], tuples: &[[i32; 7]]) {
     use oos_hal::dho::selfcal as sc;
     match what {
+        "curve" => println!("  per configuration: the DAC window every 500 codes, 2 s of settle after the switch, 7 DAC delays, 20 reads of noise: {} configurations", tuples.len()),
+        "compare" => println!("  per configuration: the old entry, then the predicting one (table guess unless --no-table): {} configurations", tuples.len()),
         "zero" => println!("  3 AFE configurations {:?}, binary searches against the AFE comparators (reg 0 bits 1..3); the offset DAC is switched off meanwhile; table now {:?}", sc::ZERO_CONFIGS, cal.zero_trims(ch)),
         _ => {
             for g in tuples {
@@ -308,7 +321,9 @@ fn selfcal_afe(x: &Job, bar: Bar1, afe_bus: afe::GpioAfe, state: &seq::State) ->
         "zero" => selfcal_zero(x, &mut hw, &mut a, t0)?,
         "probe" => selfcal_probe(x, &mut hw, &mut a)?,
         "entry" | "vertical" => selfcal_vertical(x, &mut hw, &mut a, t0)?,
-        _ => return Err("selfcal entry|zero|vertical".into()),
+        "curve" => selfcal_curve(x, &mut hw, &mut a)?,
+        "compare" => selfcal_compare(x, &mut hw, &mut a)?,
+        _ => return Err("selfcal entry|zero|vertical|curve|compare".into()),
     }
     println!("  {} AFE write groups; re-run the normal set-up (oos-ui does) to leave the cal configuration", hw.steps);
     Ok(())
@@ -418,9 +433,97 @@ fn selfcal_vertical(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::I
     Ok(())
 }
 
+/// The tuple as the host scripts read it: seven numbers, commas between.
+#[cfg(target_os = "linux")]
+fn csv(g: &[i32; 7]) -> String {
+    g.map(|x| x.to_string()).join(",")
+}
+
+/// `selfcal curve` (prototype): what each configuration's path does (`sc::record_curve`), as S, C, D and N lines.
+#[cfg(target_os = "linux")]
+fn selfcal_curve(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe) -> Result<(), String> {
+    use oos_hal::dho::selfcal as sc;
+    let (ch, cal, entries) = (x.ch, x.cal, x.entries);
+    let zt = cal.zero_trims(ch);
+    // switched to from the configuration at the other end of the table
+    let (first, last) = (entries.first().ok_or("empty table")?.g, entries.last().ok_or("empty table")?.g);
+    for g in x.tuples {
+        let guess = sc::guess_from_table(entries, *g, cal.lsb(ch, g[0] as usize)).ok_or("not in the table")?;
+        let from = if *g == first { last } else { first };
+        let Some(c) = sc::record_curve(hw, a, cal, *g, &zt, from, guess) else {
+            println!("E {} no result", csv(g));
+            continue;
+        };
+        let t = csv(g);
+        for (code, m) in &c.stat {
+            println!("S {t} {code} {m:.1}");
+        }
+        for (ms, m) in &c.settle {
+            println!("C {t} {ms:.1} {m:.1}");
+        }
+        for (d, m) in &c.delays {
+            println!("D {t} {d} {m:.1} step {} {}", c.step.0, c.step.1);
+        }
+        println!("N {t} {:.1} {:.2}", c.noise.0, c.noise.1);
+    }
+    Ok(())
+}
+
+/// `selfcal compare` (prototype): the old entry and the predicting one of each configuration, one R line each.
+#[cfg(target_os = "linux")]
+fn selfcal_compare(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe) -> Result<(), String> {
+    use oos_hal::dho::selfcal::{self as sc, CalHw};
+    let (ch, cal, entries) = (x.ch, x.cal, x.entries);
+    let zt = cal.zero_trims(ch);
+    let w = waits(x.args)?;
+    let table = !flag(x.args, "--no-table");
+    for g in x.tuples {
+        let guess = if table { sc::guess_from_table(entries, *g, cal.lsb(ch, g[0] as usize)) } else { None };
+        // the predicting entry first, right after the switch from the last configuration, so its short wait after
+        // the switch is what is tried; the old one waits its full second anyway
+        let t = hw.now_ms();
+        let new = sc::vertical_entry_fast(hw, a, cal, *g, &zt, guess, &w);
+        let new_ms = hw.now_ms() - t;
+        let t = hw.now_ms();
+        let old = sc::vertical_entry_timed(hw, a, cal, *g, &zt);
+        let old_ms = hw.now_ms() - t;
+        let (Some((o, os)), Some((n, ns))) = (old, new) else {
+            println!("E {} old {} new {}", csv(g), old.is_some(), new.is_some());
+            continue;
+        };
+        println!(
+            "R {} old {:.0} {} {:.0} {} new {:.0} {} {:.0} {} fell_back {} dscale_pct {:.3} dzero {}",
+            csv(g),
+            o.scale,
+            o.zero,
+            old_ms,
+            os.reads,
+            n.scale,
+            n.zero,
+            new_ms,
+            ns.reads,
+            ns.fell_back as u8,
+            (n.scale / o.scale - 1.0) * 100.0,
+            n.zero - o.zero
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use oos_hal::dho::calfile::{self, Selected};
+
+    /// `compare` takes today's waits unless an option names one.
+    #[test]
+    fn waits_default_to_today_and_take_each_option() {
+        use oos_hal::dho::selfcal::Waits;
+        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert_eq!(super::waits(&a("compare --ch 1")).unwrap(), Waits::TODAY);
+        let w = super::waits(&a("compare --dac-ms 5 --zero-ms 50")).unwrap();
+        assert_eq!(w, Waits { config_ms: 1000, dac_ms: 5, zero_ms: 50 });
+        assert!(super::waits(&a("compare --config-ms x")).is_err());
+    }
 
     /// The tables come from the selection resolved before them: a publication between the resolution and the reads
     /// does not give AFE and ADC tables of different sets.

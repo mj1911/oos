@@ -1088,7 +1088,7 @@ fn fast_try(
         return Err("flat line");
     }
     let tol = (0.6 * slope.abs()).max(16.0);
-    // the code for `target`: a read already near it, else the line's code, read, with up to two corrections; a code
+    // the code for `target`: a read already near it, else the line's code, read, with up to three corrections; a code
     // at a window end stands for the closer end (as `dac_for`)
     let hit = |hw: &mut dyn CalHw, a: &mut Afe, pts: &mut Vec<(i32, f64)>, target: f64| -> Option<(i32, f64)> {
         let near = pts
@@ -1100,7 +1100,7 @@ fn fast_try(
         }
         let mut c = inside(((target - b) / slope).round() as i32);
         let mut m = probe(hw, a, w, g[0], pts, c)?;
-        for _ in 0..2 {
+        for _ in 0..3 {
             if (m - target).abs() <= tol || ((c == WINDOW.0 || c == WINDOW.1) && !clipped(m)) {
                 return Some((c, m));
             }
@@ -1126,7 +1126,8 @@ fn fast_try(
     let scale = (cal.lsb(ch, g[0] as usize) * cpd).abs() * 1e9;
     let mut zero = c_hi - ((a_hi - ADC_ZERO) * (c_hi - c_lo) as f64 / (a_hi - a_lo)).trunc() as i32;
     let t = hw.now_ms();
-    for _ in 0..2 {
+    // up to 4 steps as `vertical_entry`: one noisy read (~0.3 codes on the unit) can send a right zero one code off
+    for _ in 0..4 {
         let from = a.reg(0x28) as i32;
         run(hw, a, |a, o| a.set_dac(o, zero));
         hw.sleep_ms(w.after_step(g[0], from, zero, w.zero_ms));
@@ -1137,7 +1138,7 @@ fn fast_try(
         }
         zero -= ((m - ADC_ZERO) / s2).round() as i32;
     }
-    Err("zero not reached in 2 steps")
+    Err("zero not reached in 4 steps")
 }
 
 /// Sets the offset DAC to `c`, waits, reads the stable mean and keeps the point.
@@ -1558,6 +1559,9 @@ mod tests {
         /// the DAC code the path showed at the last DAC write, and when that was
         from_dac: f64,
         t_dac: f64,
+        /// the first `zero_kicks` reads at the zero code are off by `kick` ADC codes (noise)
+        zero_kicks: usize,
+        kick: f64,
     }
 
     impl Model {
@@ -1581,6 +1585,8 @@ mod tests {
                 t: 0.0,
                 from_dac: 0.0,
                 t_dac: 0.0,
+                zero_kicks: 0,
+                kick: 0.0,
             }
         }
 
@@ -1648,7 +1654,12 @@ mod tests {
                 self.fresh = false;
             }
             let x = d - self.zero;
-            Some((ADC_ZERO + self.slope * x + self.bend * x * x).clamp(0.0, 65535.0))
+            let mut k = 0.0;
+            if x.abs() < 0.5 && self.zero_kicks > 0 {
+                self.zero_kicks -= 1;
+                k = self.kick;
+            }
+            Some((ADC_ZERO + self.slope * x + self.bend * x * x + k).clamp(0.0, 65535.0))
         }
         fn sleep_ms(&mut self, ms: u32) {
             self.t += ms as f64;
@@ -1835,6 +1846,18 @@ mod tests {
         assert!(!st.fell_back, "{:?}", st);
         assert!((e.zero - 32820).abs() <= 1, "zero {} {:?}", e.zero, st);
         assert!((e.scale / want - 1.0).abs() < 2e-3, "scale {} want {} {:?}", e.scale, want, st);
+    }
+
+    #[test]
+    fn fast_entry_refines_the_zero_through_a_noisy_read() {
+        let Some((cal, _)) = unit_cal() else { return };
+        // the first look at the zero is 0.7 codes off (the unit's noise is ~0.3 codes, 2026-12-17): the step it
+        // takes lands one code away, the next one back
+        let mut m = model(-25.0, 31000.0);
+        (m.zero_kicks, m.kick) = (2, 0.7 * 25.0);
+        let (e, st) = fast_entry(&mut m, &cal, IG0, Some(Guess { zero: 31000, slope: -25.0 })).unwrap();
+        assert!(!st.fell_back, "{:?}", st);
+        assert!((e.zero - 31000).abs() <= 1, "zero {}", e.zero);
     }
 
     #[test]

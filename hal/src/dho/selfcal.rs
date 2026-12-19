@@ -174,7 +174,6 @@ pub fn run_all_fast(
 /// is set once and waited for (`w.config_ms`); each pass then only switches the Hz filter (AFE reg 0x2e, the one
 /// register the bandwidth changes), waits `w.bw_ms` and starts from the result of the pass before. `short`: passes
 /// 2 and 3 read at the three codes of the pass before (`vertical_entry_short`).
-#[allow(clippy::too_many_arguments)] // the run's inputs, as `run_all_fast` takes them, and the prototype's switch
 pub fn run_all_visit(
     hw: &mut dyn CalHw,
     cal: &Cal,
@@ -301,7 +300,6 @@ struct Visit<'a> {
 }
 
 /// The four passes of channel `ch`, each configuration of `tuples` visited once (`run_all_visit`).
-#[allow(clippy::too_many_arguments)] // the run's state, as `run_all_inner` holds it
 fn visit_passes(
     hw: &mut dyn CalHw,
     cal: &Cal,
@@ -619,46 +617,7 @@ pub fn adc_cores(
         progress(done, total, &format!("ADC cores: offsets of mode {}", m));
         let words = cal.clone_payload();
         hw.adc_op(&mut |a| a.channel_mode(&words, m));
-        let mut o = [0i32; 8];
-        let mut converged = false;
-        // The offset registers of the cores are coupled (a step of one moves other slots too), so the response of the
-        // slots to a step is about 0.6 ADC step far from the solution and up to 2 near it (unit 2026-12-13, mode 3 of a
-        // DHO924S). A correction of the whole error then overshoots and the cores swing for ever; each core's step is
-        // halved (to a quarter) every time its error changes sign, which ends the swing.
-        let mut step = [1.0f64; 8];
-        let mut last = [0.0f64; 8];
-        for _ in 0..OFFSET_ROUNDS {
-            for n in 0..8 {
-                let on = o[n];
-                hw.adc_op(&mut |a| a.core_offset(n, on));
-            }
-            let mean = hw.adc_slots().ok_or("ADC measure unit not answering")?;
-            let mut corrected = 0;
-            for n in 0..8 {
-                let e = (mean[ord[n]] - 32768.0) / 16.0;
-                if e.abs() > 1.5 {
-                    if e * last[n] < 0.0 {
-                        step[n] = (step[n] * 0.5).max(0.25);
-                    }
-                    // full steps truncate as before; a damped step is at least one register step
-                    let d = if step[n] == 1.0 { e.trunc() } else { (step[n] * e).round().abs().max(1.0) * e.signum() };
-                    o[n] -= d as i32;
-                    corrected += 1;
-                }
-                last[n] = e;
-            }
-            if corrected == 0 {
-                converged = true;
-                break;
-            }
-            if o.iter().any(|x| !(-1024..=1023).contains(x)) {
-                break;
-            }
-            hw.sleep_ms(50);
-        }
-        if !converged {
-            return Err(format!("ADC offsets of mode {} did not converge: {:?}", m, o));
-        }
+        let o = core_offsets(hw, &ord, m)?;
         for n in 0..8 {
             cal.set16(CalAdc::off_at(m, n), o[n]);
         }
@@ -666,6 +625,52 @@ pub fn adc_cores(
     }
     progress(total, total, "ADC cores done");
     Ok(cal)
+}
+
+/// The offset loop of the ADC cores (self-cal.md 14.6) in ADC mode `m`, already set: the 8 core offsets that bring
+/// every slot of the measure unit to 32768 (`ord`: the slot of each core).
+fn core_offsets(hw: &mut dyn CalHw, ord: &[usize; 8], m: usize) -> Result<[i32; 8], String> {
+    let mut o = [0i32; 8];
+    let mut converged = false;
+    // The offset registers of the cores are coupled (a step of one moves other slots too), so the response of the
+    // slots to a step is about 0.6 ADC step far from the solution and up to 2 near it (unit 2026-12-13, mode 3 of a
+    // DHO924S). A correction of the whole error then overshoots and the cores swing for ever; each core's step is
+    // halved (to a quarter) every time its error changes sign, which ends the swing.
+    let mut step = [1.0f64; 8];
+    let mut last = [0.0f64; 8];
+    for _ in 0..OFFSET_ROUNDS {
+        for n in 0..8 {
+            let on = o[n];
+            hw.adc_op(&mut |a| a.core_offset(n, on));
+        }
+        let mean = hw.adc_slots().ok_or("ADC measure unit not answering")?;
+        let mut corrected = 0;
+        for n in 0..8 {
+            let e = (mean[ord[n]] - 32768.0) / 16.0;
+            if e.abs() > 1.5 {
+                if e * last[n] < 0.0 {
+                    step[n] = (step[n] * 0.5).max(0.25);
+                }
+                // full steps truncate as before; a damped step is at least one register step
+                let d = if step[n] == 1.0 { e.trunc() } else { (step[n] * e).round().abs().max(1.0) * e.signum() };
+                o[n] -= d as i32;
+                corrected += 1;
+            }
+            last[n] = e;
+        }
+        if corrected == 0 {
+            converged = true;
+            break;
+        }
+        if o.iter().any(|x| !(-1024..=1023).contains(x)) {
+            break;
+        }
+        hw.sleep_ms(50);
+    }
+    if !converged {
+        return Err(format!("ADC offsets of mode {} did not converge: {:?}", m, o));
+    }
+    Ok(o)
 }
 
 /// `CalHw` on a unit: AFE over its front-end bus, the gears over its lines, the FPGA ADC measure unit, the normal set-up
@@ -1193,7 +1198,6 @@ pub fn vertical_entry_fast(
 }
 
 /// The fast entry; the check it failed, where one fails.
-#[allow(clippy::too_many_arguments)] // the entry's inputs and its stats, as `vertical_entry_fast` takes them
 fn fast_try(
     hw: &mut dyn CalHw,
     a: &mut Afe,

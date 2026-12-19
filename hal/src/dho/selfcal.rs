@@ -189,7 +189,7 @@ pub fn run_all_visit(
 }
 
 /// The order of a predicting run: pass after pass (`run_all_fast`), the passes of a configuration in one visit, the
-/// same with the short path in passes 2..4 (`run_all_visit`).
+/// same with the short path in passes 2 and 3 (`run_all_visit`).
 #[derive(Clone, Copy, PartialEq)]
 enum Order {
     Passes,
@@ -1328,7 +1328,8 @@ const SHORT_PASSES: [usize; 2] = [1, 2];
 /// its target. The zero: the code of the pass before where its read is within the predicting entry's tolerance, else
 /// the one the line through that read gives; on the IG 0 paths that one is confirmed with a step and a read as the
 /// predicting entry's zero (without it 3 of 152 zeros were 2 codes off, verified on the unit, DHO924S CH1,
-/// 2026-12-19). `Err`: the check that failed, and the reads made.
+/// 2026-12-19). Its stats: `settle_ms` the bandwidth wait, `hi_ms` the three reads, `zero_ms` the confirmation.
+/// `Err`: the check that failed, and the reads made.
 pub fn vertical_entry_short(
     hw: &mut dyn CalHw,
     a: &mut Afe,
@@ -1339,10 +1340,8 @@ pub fn vertical_entry_short(
 ) -> Result<(Entry, EntryStats), (&'static str, usize)> {
     let mut st = EntryStats { rounds: 1, ..EntryStats::default() };
     let hw = &mut Counting { hw: &mut *hw, reads: 0 };
-    let t = hw.now_ms();
-    let r = short_try(hw, a, cal, g, before, w);
+    let r = short_try(hw, a, cal, g, before, w, &mut st);
     st.reads = hw.reads;
-    st.settle_ms = hw.now_ms() - t;
     match r {
         Ok(e) => {
             st.codes = Some((before.hi, before.lo));
@@ -1359,8 +1358,12 @@ fn short_try(
     g: [i32; 7],
     b: Before,
     w: &Waits,
+    st: &mut EntryStats,
 ) -> Result<Entry, &'static str> {
+    let t = hw.now_ms();
     hw.sleep_ms(w.config_ms);
+    let t1 = hw.now_ms();
+    st.settle_ms = t1 - t;
     let codes = [b.zero, b.hi, b.lo];
     let now = a.reg(0x28) as i32;
     let first = (0..3).min_by_key(|&i| (codes[i] - now).abs()).unwrap_or(0);
@@ -1373,6 +1376,8 @@ fn short_try(
         }
         m[i] = mean_stable(hw, a.ch).ok_or("no ADC read")?;
     }
+    let t = hw.now_ms();
+    st.hi_ms = t - t1;
     let ([a_z, a_hi, a_lo], [z, c_hi, c_lo]) = (m, codes);
     let off = |m: f64, target: f64| (m - target).abs() > SHORT_BAND;
     if c_hi == c_lo || off(a_hi, ADC_HI) || off(a_lo, ADC_LO) || off(a_z, ADC_ZERO) {
@@ -1385,6 +1390,7 @@ fn short_try(
         zero if g[0] == 0 => zero_steps(hw, a, w, g[0], s2, zero)?,
         zero => zero,
     };
+    st.zero_ms = hw.now_ms() - t;
     Ok(Entry { g, scale, zero })
 }
 
@@ -2370,6 +2376,29 @@ mod tests {
         assert_eq!((steps(&m1, 1), steps(&m1, 2)), (2 * n + ig0, 2 * n + ig0));
         let zero = |var: usize| entries_of(&new.blocks.iter().find(|b| b.0 == var).unwrap().2)[0].zero;
         assert_eq!((zero(1) - zero(0), zero(2) - zero(0), zero(3) - zero(0)), (5, 2, -4));
+    }
+
+    // Breaks it catches: a short entry that keeps an IG 0 zero its confirmation did not reach, or confirms the zero
+    // of an IG 1..3 path; its time not split into the wait, the reads and the confirmation.
+    #[test]
+    fn a_short_pass_gives_up_where_the_ig0_zero_does_not_settle() {
+        let Some((cal, _)) = unit_cal() else { return };
+        // the zero moved 5 codes since the pass before; every read at the new zero is 100 ADC codes off (4 codes)
+        let b = Before { zero: 31000, hi: 31901, lo: 30101 };
+        let kicked = || {
+            let mut m = model(25.0, 31005.0);
+            (m.zero_kicks, m.kick) = (1000, 100.0);
+            m
+        };
+        let mut m = kicked();
+        let r = vertical_entry_short(&mut m, &mut Afe::new(0), &cal, IG0, b, &W);
+        assert_eq!(r.map(|_| ()), Err(("zero not reached in 4 steps", 3 * 2 + 4 * 2)));
+        // the IG 1..3 paths keep the zero the line gives, unconfirmed
+        let mut m = kicked();
+        let (e, st) = vertical_entry_short(&mut m, &mut Afe::new(0), &cal, IG1, b, &W).unwrap();
+        assert_eq!((e.zero, st.reads, st.codes), (31005, 6, Some((b.hi, b.lo))));
+        assert_eq!((st.settle_ms, st.zero_ms), (W.config_ms as f64, 0.0));
+        assert!(st.hi_ms > 0.0 && st.lo_ms == 0.0, "{:?}", st);
     }
 
     // Breaks it catches: a switch not recorded, a trace that stops before `ms`, the filters not those of the passes.

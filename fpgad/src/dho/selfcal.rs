@@ -141,8 +141,8 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
     }
 }
 
-/// The waits of `compare`: `Waits::TODAY` with each of --config-ms, --dac-ms, --zero-ms, --bw-ms, --tau-ms, --tau1-ms
-/// given.
+/// The waits of `compare`, `all --fast` and `all --visit`: `Waits::TODAY` with each of --config-ms, --dac-ms,
+/// --zero-ms, --bw-ms, --tau-ms, --tau1-ms given.
 fn waits(a: &[String]) -> Result<oos_hal::dho::selfcal::Waits, String> {
     let mut w = oos_hal::dho::selfcal::Waits::TODAY;
     for (k, f) in [

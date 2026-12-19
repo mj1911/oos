@@ -2426,6 +2426,18 @@ mod tests {
         assert!(hw.m.reads < 200, "stopped soon after the cancel: {} reads", hw.m.reads);
     }
 
+    // Breaks it catches: a visit (with or without the short path) that does not look at the cancel between passes.
+    #[test]
+    fn run_all_visit_stops_on_cancel() {
+        let Some((cal, _)) = unit_cal() else { return };
+        for short in [false, true] {
+            let mut hw = Cancelled { m: model(25.0, 31000.0), after: 100 };
+            let r = run_all_visit(&mut hw, &cal, None, &[0], false, &W, short, &mut |_, _, _| {});
+            assert_eq!(r.err(), Some("cancelled".to_string()));
+            assert!(hw.m.reads < 200, "stopped soon after the cancel: {} reads", hw.m.reads);
+        }
+    }
+
     #[test]
     fn the_wait_after_a_step_follows_the_path() {
         let w = Waits { config_ms: 300, dac_ms: 5, zero_ms: 5, tau_ms: 15.0, tau1_ms: 3.0, bw_ms: 0 };

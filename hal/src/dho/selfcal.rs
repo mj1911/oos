@@ -153,17 +153,33 @@ pub fn run_all_fast(
     w: &Waits,
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Result<(Results, usize), String> {
-    run_all_inner(hw, cal, adc, chans, zero, Some(w), progress)
+    run_all_inner(hw, cal, adc, chans, zero, Some((w, false)), progress)
 }
 
-/// The loop of `run_all_with` (`fast`: `None`) and `run_all_fast`.
+/// `run_all_fast` that measures the four passes of a configuration in one visit (prototype): the gain configuration
+/// is set once and waited for (`w.config_ms`); each pass then only switches the Hz filter (AFE reg 0x2e, the one
+/// register the bandwidth changes), waits `w.bw_ms` and starts from the result of the pass before.
+pub fn run_all_visit(
+    hw: &mut dyn CalHw,
+    cal: &Cal,
+    adc: Option<&crate::dho::adc::CalAdc>,
+    chans: &[usize],
+    zero: bool,
+    w: &Waits,
+    progress: &mut dyn FnMut(usize, usize, &str),
+) -> Result<(Results, usize), String> {
+    run_all_inner(hw, cal, adc, chans, zero, Some((w, true)), progress)
+}
+
+/// The loop of `run_all_with` (`fast`: `None`), `run_all_fast` and `run_all_visit` (`fast`: the waits, and whether
+/// the passes of a configuration are measured in one visit).
 fn run_all_inner(
     hw: &mut dyn CalHw,
     cal: &Cal,
     adc: Option<&crate::dho::adc::CalAdc>,
     chans: &[usize],
     zero: bool,
-    fast: Option<&Waits>,
+    fast: Option<(&Waits, bool)>,
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Result<(Results, usize), String> {
     let mut fell = 0;
@@ -200,6 +216,11 @@ fn run_all_inner(
             r.zero.push((ch, zt));
             done += 3;
         }
+        if let Some((w, true)) = fast {
+            let mut c = Visit { done: &mut done, total, fell: &mut fell, progress: &mut *progress };
+            visit_passes(hw, cal, ch, &zt, &list(ch), &keys, w, &mut r, &mut c)?;
+            continue;
+        }
         for (var, &bw) in PASS_BW.iter().enumerate() {
             let mut a = hw.configure(ch, bw)?;
             let block = cal.block(var, ch);
@@ -217,7 +238,7 @@ fn run_all_inner(
                 );
                 let m = match fast {
                     None => vertical_entry(hw, &mut a, cal, *g, &zt),
-                    Some(w) => {
+                    Some((w, _)) => {
                         let guess = guess_from_table(&table, *g, cal.lsb(ch, g[0] as usize));
                         vertical_entry_fast(hw, &mut a, cal, *g, &zt, guess, w).map(|(e, st)| {
                             fell += st.fell_back as usize;
@@ -241,6 +262,71 @@ fn run_all_inner(
     progress(total, total, "done");
     r.adc = adc_new;
     Ok((r, fell))
+}
+
+/// The counters `visit_passes` shares with its run.
+struct Visit<'a> {
+    done: &'a mut usize,
+    total: usize,
+    fell: &'a mut usize,
+    progress: &'a mut dyn FnMut(usize, usize, &str),
+}
+
+/// The four passes of channel `ch`, each configuration of `tuples` visited once (`run_all_visit`).
+#[allow(clippy::too_many_arguments)] // the run's state, as `run_all_inner` holds it
+fn visit_passes(
+    hw: &mut dyn CalHw,
+    cal: &Cal,
+    ch: usize,
+    zt: &[i32; 20],
+    tuples: &[[i32; 7]],
+    keys: &[i64],
+    w: &Waits,
+    r: &mut Results,
+    c: &mut Visit,
+) -> Result<(), String> {
+    let mut a = hw.configure(ch, PASS_BW[0])?;
+    let blocks: Vec<Vec<Rec>> = (0..PASS_BW.len()).map(|var| cal.block(var, ch)).collect();
+    let tables: Vec<Vec<Entry>> = blocks.iter().map(|b| entries_of(b)).collect();
+    // the passes after the first: the gain configuration stays, only the filter changes
+    let wbw = Waits { config_ms: w.bw_ms, ..*w };
+    let mut got: Vec<Vec<Entry>> = (0..PASS_BW.len()).map(|_| Vec::new()).collect();
+    for (k, g) in tuples.iter().enumerate() {
+        let lsb = cal.lsb(ch, g[0] as usize);
+        for (var, &bw) in PASS_BW.iter().enumerate() {
+            if hw.cancelled() {
+                return Err("cancelled".into());
+            }
+            (c.progress)(
+                *c.done,
+                c.total,
+                &format!("CH{} configuration {} of {}, pass {} of 4", ch + 1, k + 1, tuples.len(), var + 1),
+            );
+            run(hw, &mut a, |a, o| a.hz_filter(o, crate::dho::afe::filter(bw, 0)));
+            let guess = match var {
+                0 => guess_from_table(&tables[0], *g, lsb),
+                _ => got[var - 1]
+                    .last()
+                    .and_then(|e| guess_from_table(std::slice::from_ref(e), *g, lsb))
+                    .or_else(|| guess_from_table(&tables[var], *g, lsb)),
+            };
+            let (m, st) = vertical_entry_fast(hw, &mut a, cal, *g, zt, guess, if var == 0 { w } else { &wbw })
+                .ok_or_else(|| format!("CH{} {:?}: no measurement", ch + 1, g))?;
+            *c.fell += st.fell_back as usize;
+            if let Some(e) = tables[var].iter().find(|e| e.g == *g) {
+                r.worst = r.worst.max((m.scale / e.scale - 1.0).abs());
+            }
+            got[var].push(m);
+            *c.done += 1;
+        }
+    }
+    for (var, block) in blocks.into_iter().enumerate() {
+        let mut nb = block;
+        rebuild_scales(&mut nb, keys, &got[var]);
+        r.measured += got[var].len();
+        r.blocks.push((var, ch, nb));
+    }
+    Ok(())
 }
 
 /// Publishes the results as OOS's new calibration set (`calfile::publish`, self-cal.md 7.3). The tables are edited
@@ -959,11 +1045,15 @@ pub struct Waits {
     pub tau_ms: f64,
     /// the same for the IG 1..3 paths
     pub tau1_ms: f64,
+    /// the wait after a bandwidth switch when the four passes of a configuration are measured in one visit
+    /// (`run_all_visit`; the wait after the configuration itself is `config_ms`)
+    pub bw_ms: u32,
 }
 
 impl Waits {
     /// The waits of `vertical_entry`.
-    pub const TODAY: Waits = Waits { config_ms: 1000, dac_ms: 30, zero_ms: 300, tau_ms: 0.0, tau1_ms: 0.0 };
+    pub const TODAY: Waits =
+        Waits { config_ms: 1000, dac_ms: 30, zero_ms: 300, tau_ms: 0.0, tau1_ms: 0.0, bw_ms: 1000 };
 
     /// The wait after a DAC step from code `from` to `to` on a path of input gain `ig`, at least `min` ms.
     pub fn after_step(&self, ig: i32, from: i32, to: i32, min: u32) -> u32 {
@@ -1231,6 +1321,41 @@ fn two_points(
         probe(hw, a, w, ig, pts, next)?;
     }
     None
+}
+
+/// What a bandwidth switch does to configuration `g` (prototype measurement for `run_all_visit`): set at the first
+/// pass's filter and `guess`'s zero code for 1 s, then each other pass's filter in turn, as a visit switches them;
+/// after each switch (ms after it, mean) for `ms` ms.
+pub fn record_bw_settle(
+    hw: &mut dyn CalHw,
+    a: &mut Afe,
+    cal: &Cal,
+    g: [i32; 7],
+    zero_trims: &[i32; 20],
+    guess: Guess,
+    ms: f64,
+) -> Option<Vec<Vec<(f64, f64)>>> {
+    let ch = a.ch;
+    run(hw, a, |a, o| a.hz_filter(o, crate::dho::afe::filter(PASS_BW[0], 0)));
+    run(hw, a, |a, o| a.set_config(o, cal, g, zero_trims));
+    run(hw, a, |a, o| a.set_dac(o, guess.zero));
+    hw.sleep_ms(1000);
+    let mut out = Vec::new();
+    for &bw in &PASS_BW[1..] {
+        let t = hw.now_ms();
+        run(hw, a, |a, o| a.hz_filter(o, crate::dho::afe::filter(bw, 0)));
+        let mut v = Vec::new();
+        for _ in 0..1000 {
+            let m = hw.adc_mean(ch)?;
+            let at = hw.now_ms() - t;
+            v.push((at, m));
+            if at >= ms {
+                break;
+            }
+        }
+        out.push(v);
+    }
+    Some(out)
 }
 
 /// The delays after a DAC step at which `record_curve` reads once (ms).
@@ -1562,6 +1687,9 @@ mod tests {
         /// the first `zero_kicks` reads at the zero code are off by `kick` ADC codes (noise)
         zero_kicks: usize,
         kick: f64,
+        /// every sleep (ms), and the Hz filter field of AFE reg 0x2e (the bandwidth) at every ADC read
+        sleeps: Vec<u32>,
+        filters: Vec<u16>,
     }
 
     impl Model {
@@ -1587,6 +1715,8 @@ mod tests {
                 t_dac: 0.0,
                 zero_kicks: 0,
                 kick: 0.0,
+                sleeps: Vec::new(),
+                filters: Vec::new(),
             }
         }
 
@@ -1647,6 +1777,7 @@ mod tests {
         }
         fn adc_mean(&mut self, _ch: usize) -> Option<f64> {
             self.reads += 1;
+            self.filters.push(self.regs[0x2e] & FILTER_FIELD);
             self.t += 10.0;
             let mut d = self.dac_now();
             if self.fresh {
@@ -1663,6 +1794,7 @@ mod tests {
         }
         fn sleep_ms(&mut self, ms: u32) {
             self.t += ms as f64;
+            self.sleeps.push(ms);
         }
         fn now_ms(&mut self) -> f64 {
             self.t
@@ -1731,7 +1863,8 @@ mod tests {
         assert!(s.reads >= 20 && s.rounds == 1 && !s.fell_back, "{:?}", s);
     }
 
-    const W: Waits = Waits { config_ms: 200, dac_ms: 5, zero_ms: 5, tau_ms: 15.0, tau1_ms: 3.0 };
+    // bw_ms: a wait no other step of an entry makes, so the tests can count it
+    const W: Waits = Waits { config_ms: 200, dac_ms: 5, zero_ms: 5, tau_ms: 15.0, tau1_ms: 3.0, bw_ms: 1 };
     const IG0: [i32; 7] = [0, 1, 2, 1, 0, 2, 1];
     const IG1: [i32; 7] = [1, 2, 2, 3, 0, 3, 0];
 
@@ -1927,6 +2060,84 @@ mod tests {
         }
     }
 
+    /// The Hz filter field of AFE reg 0x2e (`Afe::hz_filter`: bits 0..7 and 9..10).
+    const FILTER_FIELD: u16 = 0x06ff;
+
+    /// The filter fields of the four passes.
+    fn pass_filters() -> Vec<u16> {
+        PASS_BW
+            .iter()
+            .map(|&bw| {
+                let mut o = Vec::new();
+                Afe::new(0).hz_filter(&mut o, crate::dho::afe::filter(bw, 0));
+                match o[..] {
+                    [Op::Afe { val, .. }] => val & FILTER_FIELD,
+                    _ => unreachable!(),
+                }
+            })
+            .collect()
+    }
+
+    // Breaks it catches: a visit that measures another configuration or pass than the passes order would; a pass
+    // measured without its filter; the gain configuration's wait paid in every pass instead of once per visit.
+    #[test]
+    fn a_visit_measures_every_pass_with_one_configuration_wait() {
+        let Some((cal, _)) = unit_cal() else { return };
+        let (old, _) = run_all_fast(&mut model(25.0, 31000.0), &cal, None, &[0], false, &W, &mut |_, _, _| {}).unwrap();
+        let mut m = model(25.0, 31000.0);
+        let (new, fell) = run_all_visit(&mut m, &cal, None, &[0], false, &W, &mut |_, _, _| {}).unwrap();
+        assert_eq!((new.measured, fell), (old.measured, 0));
+        assert_eq!(new.blocks.len(), old.blocks.len());
+        for ((nv, nc, nb), (ov, oc, ob)) in new.blocks.iter().zip(&old.blocks) {
+            assert_eq!((nv, nc), (ov, oc));
+            let (ne, oe) = (entries_of(nb), entries_of(ob));
+            assert_eq!(ne.len(), oe.len());
+            for (n, o) in ne.iter().zip(&oe) {
+                assert_eq!(n.g, o.g);
+                same(n, o);
+            }
+        }
+        let n = old.measured / PASS_BW.len();
+        // one configuration wait per visit, a bandwidth wait for each of the three other passes
+        let waits = |ms: u32| m.sleeps.iter().filter(|&&s| s == ms).count();
+        assert_eq!((waits(W.config_ms), waits(W.bw_ms)), (n, 3 * n));
+        // the reads of each visit see the four filters in the order of the passes
+        let mut seen = m.filters.clone();
+        seen.dedup();
+        assert_eq!(seen.len(), 4 * n);
+        assert!(seen.chunks(4).all(|c| c == pass_filters()), "{:?}", &seen[..8]);
+    }
+
+    // Breaks it catches: the passes after the first guessed from the table instead of from the pass just measured.
+    #[test]
+    fn a_visit_guesses_each_pass_from_the_one_before() {
+        let Some((cal, _)) = unit_cal() else { return };
+        // the model's zero is far from the table's: only the first pass of a visit starts from a wrong guess
+        let mut old = model(25.0, 31000.0);
+        run_all_fast(&mut old, &cal, None, &[0], false, &W, &mut |_, _, _| {}).unwrap();
+        let mut new = model(25.0, 31000.0);
+        run_all_visit(&mut new, &cal, None, &[0], false, &W, &mut |_, _, _| {}).unwrap();
+        assert!(new.reads * 3 < old.reads * 2, "reads: visit {}, passes {}", new.reads, old.reads);
+    }
+
+    // Breaks it catches: a switch not recorded, a trace that stops before `ms`, the filters not those of the passes.
+    #[test]
+    fn a_bandwidth_settle_reads_after_each_switch() {
+        let Some((cal, _)) = unit_cal() else { return };
+        let mut m = model(25.0, 31000.0);
+        let guess = Guess { zero: 31000, slope: 25.0 };
+        let s = record_bw_settle(&mut m, &mut Afe::new(0), &cal, IG0, &cal.zero_trims(0), guess, 500.0).unwrap();
+        assert_eq!(s.len(), PASS_BW.len() - 1);
+        for v in &s {
+            assert!(v.windows(2).all(|w| w[0].0 < w[1].0), "{:?}", v);
+            assert!(v.last().unwrap().0 >= 500.0 && v.first().unwrap().0 <= 10.0);
+            assert_eq!(v.last().unwrap().1, ADC_ZERO);
+        }
+        let mut seen = m.filters.clone();
+        seen.dedup();
+        assert_eq!(seen, pass_filters()[1..]);
+    }
+
     /// A model that the user cancels after `after` ADC reads.
     struct Cancelled {
         m: Model,
@@ -1965,7 +2176,7 @@ mod tests {
 
     #[test]
     fn the_wait_after_a_step_follows_the_path() {
-        let w = Waits { config_ms: 300, dac_ms: 5, zero_ms: 5, tau_ms: 15.0, tau1_ms: 3.0 };
+        let w = Waits { config_ms: 300, dac_ms: 5, zero_ms: 5, tau_ms: 15.0, tau1_ms: 3.0, bw_ms: 0 };
         // IG 0: 15 * ln(4000 / 0.1) = 159 ms; IG 1..3: 3 * ln(40000) = 32 ms; no step: the minimum
         assert_eq!((w.after_step(0, 30000, 34000, 5), w.after_step(1, 30000, 34000, 5)), (159, 32));
         assert_eq!(w.after_step(2, 30000, 30000, 5), 5);

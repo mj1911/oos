@@ -141,10 +141,16 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
     }
 }
 
-/// The waits of `compare`: `Waits::TODAY` with each of --config-ms, --dac-ms, --zero-ms, --tau-ms, --tau1-ms given.
+/// The waits of `compare`: `Waits::TODAY` with each of --config-ms, --dac-ms, --zero-ms, --bw-ms, --tau-ms, --tau1-ms
+/// given.
 fn waits(a: &[String]) -> Result<oos_hal::dho::selfcal::Waits, String> {
     let mut w = oos_hal::dho::selfcal::Waits::TODAY;
-    for (k, f) in [("--config-ms", &mut w.config_ms), ("--dac-ms", &mut w.dac_ms), ("--zero-ms", &mut w.zero_ms)] {
+    for (k, f) in [
+        ("--config-ms", &mut w.config_ms),
+        ("--dac-ms", &mut w.dac_ms),
+        ("--zero-ms", &mut w.zero_ms),
+        ("--bw-ms", &mut w.bw_ms),
+    ] {
         if let Some(v) = opt(a, k) {
             *f = v.parse().map_err(|e| format!("{k}: {e}"))?;
         }
@@ -163,6 +169,7 @@ fn selfcal_dry(what: &str, ch: usize, cal: &afe::Cal, entries: &[oos_hal::dho::s
     match what {
         "curve" => println!("  per configuration: the DAC window every 500 codes, 2 s of settle after the switch, 7 DAC delays, 20 reads of noise: {} configurations", tuples.len()),
         "compare" => println!("  per configuration: the old entry, then the predicting one (table guess unless --no-table): {} configurations", tuples.len()),
+        "bwsettle" => println!("  per configuration: 1 s at the first pass's filter, then each other pass's filter with --ms (1000) ms of reads: {} configurations", tuples.len()),
         "zero" => println!("  3 AFE configurations {:?}, binary searches against the AFE comparators (reg 0 bits 1..3); the offset DAC is switched off meanwhile; table now {:?}", sc::ZERO_CONFIGS, cal.zero_trims(ch)),
         _ => {
             for g in tuples {
@@ -309,7 +316,12 @@ fn selfcal_all(
                 last = s.to_string();
             }
         };
-        let r = if has("--fast") {
+        // (prototype) --visit: the predicting entry, the four passes of a configuration in one visit
+        let r = if has("--visit") {
+            let (r, fell) = sc::run_all_visit(unit, cal, adc_base, &chans, has("--zero"), &waits(x.args)?, &mut show)?;
+            println!("  visit: {} of {} entries fell back to the search", fell, r.measured);
+            r
+        } else if has("--fast") {
             let (r, fell) = sc::run_all_fast(unit, cal, adc_base, &chans, has("--zero"), &waits(x.args)?, &mut show)?;
             println!("  fast: {} of {} entries fell back to the search", fell, r.measured);
             r
@@ -348,7 +360,8 @@ fn selfcal_afe(x: &Job, bar: Bar1, afe_bus: afe::GpioAfe, state: &seq::State) ->
         "entry" | "vertical" => selfcal_vertical(x, &mut hw, &mut a, t0)?,
         "curve" => selfcal_curve(x, &mut hw, &mut a)?,
         "compare" => selfcal_compare(x, &mut hw, &mut a)?,
-        _ => return Err("selfcal entry|zero|vertical|curve|compare".into()),
+        "bwsettle" => selfcal_bwsettle(x, &mut hw, &mut a)?,
+        _ => return Err("selfcal entry|zero|vertical|curve|compare|bwsettle".into()),
     }
     println!("  {} AFE write groups; re-run the normal set-up (oos-ui does) to leave the cal configuration", hw.steps);
     Ok(())
@@ -495,6 +508,29 @@ fn selfcal_curve(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe) -> Result<(), Strin
     Ok(())
 }
 
+/// `selfcal bwsettle` (prototype): what each bandwidth switch of a visit does (`sc::record_bw_settle`), one
+/// W line (tuple, block group switched to, ms after the switch, mean) per read.
+#[cfg(target_os = "linux")]
+fn selfcal_bwsettle(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe) -> Result<(), String> {
+    use oos_hal::dho::selfcal as sc;
+    let (ch, cal, entries) = (x.ch, x.cal, x.entries);
+    let zt = cal.zero_trims(ch);
+    let ms = opt(x.args, "--ms").map_or(Ok(1000.0), |v| v.parse::<f64>()).map_err(|e| format!("--ms: {e}"))?;
+    for g in x.tuples {
+        let guess = sc::guess_from_table(entries, *g, cal.lsb(ch, g[0] as usize)).ok_or("not in the table")?;
+        let Some(s) = sc::record_bw_settle(hw, a, cal, *g, &zt, guess, ms) else {
+            println!("E {} no result", csv(g));
+            continue;
+        };
+        for (k, v) in s.iter().enumerate() {
+            for (t, m) in v {
+                println!("W {} {} {t:.1} {m:.1} slope {:.3}", csv(g), k + 1, guess.slope);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `selfcal compare` (prototype): the old entry and the predicting one of each configuration, one R line each.
 #[cfg(target_os = "linux")]
 fn selfcal_compare(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe) -> Result<(), String> {
@@ -550,7 +586,8 @@ mod tests {
         let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
         assert_eq!(super::waits(&a("compare --ch 1")).unwrap(), Waits::TODAY);
         let w = super::waits(&a("compare --dac-ms 5 --zero-ms 50 --tau-ms 15 --tau1-ms 3")).unwrap();
-        assert_eq!(w, Waits { config_ms: 1000, dac_ms: 5, zero_ms: 50, tau_ms: 15.0, tau1_ms: 3.0 });
+        assert_eq!(w, Waits { config_ms: 1000, dac_ms: 5, zero_ms: 50, tau_ms: 15.0, tau1_ms: 3.0, bw_ms: 1000 });
+        assert_eq!(super::waits(&a("all --bw-ms 20")).unwrap(), Waits { bw_ms: 20, ..Waits::TODAY });
         assert!(super::waits(&a("compare --tau-ms x")).is_err());
         assert!(super::waits(&a("compare --config-ms x")).is_err());
     }

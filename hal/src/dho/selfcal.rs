@@ -99,6 +99,8 @@ pub struct EntryStats {
     pub fell_back: bool,
     /// the check the fast entry failed, where it fell back
     pub why: Option<&'static str>,
+    /// the DAC codes of the reads the scale was taken from (ADC 55268, ADC 10268), where a predicting entry measured
+    pub codes: Option<(i32, i32)>,
 }
 
 /// Bandwidth codes of the four vertical passes (filters S20M, 155 M, 315 M, (3, 3, 7)) -> block groups 0..3.
@@ -115,6 +117,18 @@ pub struct Results {
     /// largest relative change of a measured scale against the active table
     pub worst: f64,
     pub measured: usize,
+    /// what the passes of a visit did (`run_all_visit`, prototype)
+    pub visit: VisitStats,
+}
+
+/// The passes of a visit (`run_all_visit`, prototype).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VisitStats {
+    /// passes tried on the short path, and those that went on to the predicting entry
+    pub short: usize,
+    pub short_fell: usize,
+    /// ADC reads (`adc_mean`) of each pass
+    pub reads: [usize; 4],
 }
 
 /// The whole user self-cal for `chans`: AFE zero (optional), then the four vertical passes per channel.
@@ -153,12 +167,14 @@ pub fn run_all_fast(
     w: &Waits,
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Result<(Results, usize), String> {
-    run_all_inner(hw, cal, adc, chans, zero, Some((w, false)), progress)
+    run_all_inner(hw, cal, adc, chans, zero, Some((w, Order::Passes)), progress)
 }
 
 /// `run_all_fast` that measures the four passes of a configuration in one visit (prototype): the gain configuration
 /// is set once and waited for (`w.config_ms`); each pass then only switches the Hz filter (AFE reg 0x2e, the one
-/// register the bandwidth changes), waits `w.bw_ms` and starts from the result of the pass before.
+/// register the bandwidth changes), waits `w.bw_ms` and starts from the result of the pass before. `short`: passes
+/// 2 and 3 read at the three codes of the pass before (`vertical_entry_short`).
+#[allow(clippy::too_many_arguments)] // the run's inputs, as `run_all_fast` takes them, and the prototype's switch
 pub fn run_all_visit(
     hw: &mut dyn CalHw,
     cal: &Cal,
@@ -166,20 +182,29 @@ pub fn run_all_visit(
     chans: &[usize],
     zero: bool,
     w: &Waits,
+    short: bool,
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Result<(Results, usize), String> {
-    run_all_inner(hw, cal, adc, chans, zero, Some((w, true)), progress)
+    run_all_inner(hw, cal, adc, chans, zero, Some((w, if short { Order::Short } else { Order::Visit })), progress)
 }
 
-/// The loop of `run_all_with` (`fast`: `None`), `run_all_fast` and `run_all_visit` (`fast`: the waits, and whether
-/// the passes of a configuration are measured in one visit).
+/// The order of a predicting run: pass after pass (`run_all_fast`), the passes of a configuration in one visit, the
+/// same with the short path in passes 2..4 (`run_all_visit`).
+#[derive(Clone, Copy, PartialEq)]
+enum Order {
+    Passes,
+    Visit,
+    Short,
+}
+
+/// The loop of `run_all_with` (`fast`: `None`), `run_all_fast` and `run_all_visit` (`fast`: the waits and the order).
 fn run_all_inner(
     hw: &mut dyn CalHw,
     cal: &Cal,
     adc: Option<&crate::dho::adc::CalAdc>,
     chans: &[usize],
     zero: bool,
-    fast: Option<(&Waits, bool)>,
+    fast: Option<(&Waits, Order)>,
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Result<(Results, usize), String> {
     let mut fell = 0;
@@ -216,8 +241,9 @@ fn run_all_inner(
             r.zero.push((ch, zt));
             done += 3;
         }
-        if let Some((w, true)) = fast {
-            let mut c = Visit { done: &mut done, total, fell: &mut fell, progress: &mut *progress };
+        if let Some((w, o)) = fast.filter(|f| f.1 != Order::Passes) {
+            let mut c =
+                Visit { done: &mut done, total, fell: &mut fell, short: o == Order::Short, progress: &mut *progress };
             visit_passes(hw, cal, ch, &zt, &list(ch), &keys, w, &mut r, &mut c)?;
             continue;
         }
@@ -269,6 +295,8 @@ struct Visit<'a> {
     done: &'a mut usize,
     total: usize,
     fell: &'a mut usize,
+    /// passes 2 and 3 on the short path
+    short: bool,
     progress: &'a mut dyn FnMut(usize, usize, &str),
 }
 
@@ -293,6 +321,8 @@ fn visit_passes(
     let mut got: Vec<Vec<Entry>> = (0..PASS_BW.len()).map(|_| Vec::new()).collect();
     for (k, g) in tuples.iter().enumerate() {
         let lsb = cal.lsb(ch, g[0] as usize);
+        // the codes the pass before read at: its zero and its two targets
+        let mut before: Option<Before> = None;
         for (var, &bw) in PASS_BW.iter().enumerate() {
             if hw.cancelled() {
                 return Err("cancelled".into());
@@ -310,8 +340,25 @@ fn visit_passes(
                     .and_then(|e| guess_from_table(std::slice::from_ref(e), *g, lsb))
                     .or_else(|| guess_from_table(&tables[var], *g, lsb)),
             };
-            let (m, st) = vertical_entry_fast(hw, &mut a, cal, *g, zt, guess, if var == 0 { w } else { &wbw })
-                .ok_or_else(|| format!("CH{} {:?}: no measurement", ch + 1, g))?;
+            let short = match before.filter(|_| c.short && SHORT_PASSES.contains(&var)) {
+                Some(b) => {
+                    r.visit.short += 1;
+                    let s = vertical_entry_short(hw, &mut a, cal, *g, b, &wbw);
+                    r.visit.reads[var] += s.as_ref().map_or_else(|f| f.1, |e| e.1.reads);
+                    r.visit.short_fell += s.is_err() as usize;
+                    s.ok()
+                }
+                None => None,
+            };
+            let (m, st) = match short {
+                Some(e) => e,
+                None => vertical_entry_fast(hw, &mut a, cal, *g, zt, guess, if var == 0 { w } else { &wbw })
+                    .ok_or_else(|| format!("CH{} {:?}: no measurement", ch + 1, g))?,
+            };
+            if short.is_none() {
+                r.visit.reads[var] += st.reads;
+            }
+            before = st.codes.map(|(hi, lo)| Before { zero: m.zero, hi, lo });
             *c.fell += st.fell_back as usize;
             if let Some(e) = tables[var].iter().find(|e| e.g == *g) {
                 r.worst = r.worst.max((m.scale / e.scale - 1.0).abs());
@@ -1212,8 +1259,7 @@ fn fast_try(
     if (s2 / slope - 1.0).abs() > 0.05 {
         return Err("the targets off the probes' line");
     }
-    let cpd = (c_hi - c_lo) as f64 / ((a_hi - a_lo) / crate::dho::readout::CODES_PER_DIV);
-    let scale = (cal.lsb(ch, g[0] as usize) * cpd).abs() * 1e9;
+    let scale = scale_of(cal, ch, g, (c_hi, a_hi), (c_lo, a_lo));
     let mut zero = c_hi - ((a_hi - ADC_ZERO) * (c_hi - c_lo) as f64 / (a_hi - a_lo)).trunc() as i32;
     let t = hw.now_ms();
     // up to 4 steps as `vertical_entry`: one noisy read (~0.3 codes on the unit) can send a right zero one code off
@@ -1224,11 +1270,96 @@ fn fast_try(
         let m = mean_stable(hw, ch).ok_or("no ADC read")?;
         if (m - ADC_ZERO).abs() <= (0.6 * s2.abs()).max(8.0) {
             st.zero_ms = hw.now_ms() - t;
+            st.codes = Some((c_hi, c_lo));
             return Ok(Entry { g, scale, zero });
         }
         zero -= ((m - ADC_ZERO) / s2).round() as i32;
     }
     Err("zero not reached in 4 steps")
+}
+
+/// The scale (nV per ADC code) of configuration `g` from its reads (code, mean) at the two targets.
+fn scale_of(cal: &Cal, ch: usize, g: [i32; 7], hi: (i32, f64), lo: (i32, f64)) -> f64 {
+    let cpd = (hi.0 - lo.0) as f64 / ((hi.1 - lo.1) / crate::dho::readout::CODES_PER_DIV);
+    (cal.lsb(ch, g[0] as usize) * cpd).abs() * 1e9
+}
+
+/// The codes a pass read at, for the next pass of the same configuration: its zero and its two targets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Before {
+    pub zero: i32,
+    pub hi: i32,
+    pub lo: i32,
+}
+
+/// How far the short path's reads may be from their targets (ADC codes, 0.06 divisions; prototype): the scale is
+/// taken from the means read, and the paths are straight within 13..53 codes over the DAC window (phase-1 curves,
+/// verified on the unit, DHO924S CH1, 2026-12-17). Between the passes the filter moves the gain by about 0.15 % and the
+/// zero by 3..7 DAC codes (verified on the unit, 2026-12-18): 26..35 ADC codes at the targets, more than the 16 of
+/// the predicting entry.
+const SHORT_BAND: f64 = 450.0;
+
+/// The passes of a visit (0-based) that take the short path: the filters of block groups 1 and 2 settle within 45 ms
+/// after the switch, the one of group 3 only after 67..342 ms (bwsettle, verified on the unit, DHO924S CH1,
+/// 2026-12-18), longer than the bandwidth wait: pass 4 keeps the predicting entry.
+const SHORT_PASSES: [usize; 2] = [1, 2];
+
+/// The short path of a pass after the first in a visit (prototype): the configuration is set and only the filter
+/// changed; after `w.config_ms` (the bandwidth wait) it reads at the three codes of the pass before, the one the DAC
+/// holds first (no step), and takes the scale from the two target reads and the zero from the line through the zero
+/// read, when each read is within `SHORT_BAND` of its target. `Err`: the check that failed, and the reads made.
+pub fn vertical_entry_short(
+    hw: &mut dyn CalHw,
+    a: &mut Afe,
+    cal: &Cal,
+    g: [i32; 7],
+    before: Before,
+    w: &Waits,
+) -> Result<(Entry, EntryStats), (&'static str, usize)> {
+    let mut st = EntryStats { rounds: 1, ..EntryStats::default() };
+    let hw = &mut Counting { hw: &mut *hw, reads: 0 };
+    let t = hw.now_ms();
+    let r = short_try(hw, a, cal, g, before, w);
+    st.reads = hw.reads;
+    st.settle_ms = hw.now_ms() - t;
+    match r {
+        Ok(e) => {
+            st.codes = Some((before.hi, before.lo));
+            Ok((e, st))
+        }
+        Err(why) => Err((why, st.reads)),
+    }
+}
+
+fn short_try(
+    hw: &mut dyn CalHw,
+    a: &mut Afe,
+    cal: &Cal,
+    g: [i32; 7],
+    b: Before,
+    w: &Waits,
+) -> Result<Entry, &'static str> {
+    hw.sleep_ms(w.config_ms);
+    let codes = [b.zero, b.hi, b.lo];
+    let now = a.reg(0x28) as i32;
+    let first = (0..3).min_by_key(|&i| (codes[i] - now).abs()).unwrap_or(0);
+    let mut m = [0.0; 3];
+    for i in std::iter::once(first).chain((0..3).filter(|&i| i != first)) {
+        if a.reg(0x28) as i32 != codes[i] {
+            let from = a.reg(0x28) as i32;
+            run(hw, a, |a, o| a.set_dac(o, codes[i]));
+            hw.sleep_ms(w.after_step(g[0], from, codes[i], w.dac_ms));
+        }
+        m[i] = mean_stable(hw, a.ch).ok_or("no ADC read")?;
+    }
+    let ([a_z, a_hi, a_lo], [z, c_hi, c_lo]) = (m, codes);
+    let off = |m: f64, target: f64| (m - target).abs() > SHORT_BAND;
+    if c_hi == c_lo || off(a_hi, ADC_HI) || off(a_lo, ADC_LO) || off(a_z, ADC_ZERO) {
+        return Err("a read off its target");
+    }
+    let s2 = (a_hi - a_lo) / (c_hi - c_lo) as f64;
+    let scale = scale_of(cal, a.ch, g, (c_hi, a_hi), (c_lo, a_lo));
+    Ok(Entry { g, scale, zero: z - ((a_z - ADC_ZERO) / s2).round() as i32 })
 }
 
 /// Sets the offset DAC to `c`, waits, reads the stable mean and keeps the point.
@@ -1690,6 +1821,11 @@ mod tests {
         /// every sleep (ms), and the Hz filter field of AFE reg 0x2e (the bandwidth) at every ADC read
         sleeps: Vec<u32>,
         filters: Vec<u16>,
+        /// per pass (by the filter field of reg 0x2e): a factor on the slope and a shift of the zero (DAC codes)
+        passes: [(f64, f64); 4],
+        fields: Vec<u16>,
+        /// the filter field of reg 0x2e at every write of the offset DAC (reg 0x28)
+        dac_writes: Vec<u16>,
     }
 
     impl Model {
@@ -1717,6 +1853,9 @@ mod tests {
                 kick: 0.0,
                 sleeps: Vec::new(),
                 filters: Vec::new(),
+                passes: [(1.0, 0.0); 4],
+                fields: pass_filters(),
+                dac_writes: Vec::new(),
             }
         }
 
@@ -1758,6 +1897,7 @@ mod tests {
                         self.t_dac = self.t;
                         self.prev_dac = self.regs[0x28] as f64;
                         self.fresh = true;
+                        self.dac_writes.push(self.regs[0x2e] & FILTER_FIELD);
                     }
                     self.regs[reg as usize] = val;
                     if self.thr.contains_key(&reg) {
@@ -1784,13 +1924,15 @@ mod tests {
                 d -= self.lag * (d - self.prev_dac);
                 self.fresh = false;
             }
-            let x = d - self.zero;
+            let field = self.regs[0x2e] & FILTER_FIELD;
+            let (f, dz) = self.fields.iter().position(|&x| x == field).map_or((1.0, 0.0), |i| self.passes[i]);
+            let x = d - (self.zero + dz);
             let mut k = 0.0;
             if x.abs() < 0.5 && self.zero_kicks > 0 {
                 self.zero_kicks -= 1;
                 k = self.kick;
             }
-            Some((ADC_ZERO + self.slope * x + self.bend * x * x + k).clamp(0.0, 65535.0))
+            Some((ADC_ZERO + f * self.slope * x + self.bend * x * x + k).clamp(0.0, 65535.0))
         }
         fn sleep_ms(&mut self, ms: u32) {
             self.t += ms as f64;
@@ -2085,7 +2227,7 @@ mod tests {
         let Some((cal, _)) = unit_cal() else { return };
         let (old, _) = run_all_fast(&mut model(25.0, 31000.0), &cal, None, &[0], false, &W, &mut |_, _, _| {}).unwrap();
         let mut m = model(25.0, 31000.0);
-        let (new, fell) = run_all_visit(&mut m, &cal, None, &[0], false, &W, &mut |_, _, _| {}).unwrap();
+        let (new, fell) = run_all_visit(&mut m, &cal, None, &[0], false, &W, false, &mut |_, _, _| {}).unwrap();
         assert_eq!((new.measured, fell), (old.measured, 0));
         assert_eq!(new.blocks.len(), old.blocks.len());
         for ((nv, nc, nb), (ov, oc, ob)) in new.blocks.iter().zip(&old.blocks) {
@@ -2116,8 +2258,84 @@ mod tests {
         let mut old = model(25.0, 31000.0);
         run_all_fast(&mut old, &cal, None, &[0], false, &W, &mut |_, _, _| {}).unwrap();
         let mut new = model(25.0, 31000.0);
-        run_all_visit(&mut new, &cal, None, &[0], false, &W, &mut |_, _, _| {}).unwrap();
+        run_all_visit(&mut new, &cal, None, &[0], false, &W, false, &mut |_, _, _| {}).unwrap();
         assert!(new.reads * 3 < old.reads * 2, "reads: visit {}, passes {}", new.reads, old.reads);
+    }
+
+    /// A visit of CH1 on `m`, the short path in passes 2..4 or not.
+    fn visit(m: &mut Model, cal: &Cal, short: bool) -> Results {
+        run_all_visit(m, cal, None, &[0], false, &W, short, &mut |_, _, _| {}).unwrap().0
+    }
+
+    fn same_blocks(new: &Results, old: &Results) {
+        assert_eq!(new.blocks.len(), old.blocks.len());
+        for ((nv, nc, nb), (ov, oc, ob)) in new.blocks.iter().zip(&old.blocks) {
+            assert_eq!((nv, nc), (ov, oc));
+            for (n, o) in entries_of(nb).iter().zip(&entries_of(ob)) {
+                assert_eq!(n.g, o.g);
+                same(n, o);
+            }
+        }
+    }
+
+    // Breaks it catches: a short pass that steps the DAC to the code it already holds, or reads more than its three
+    // points; entries that differ from the predicting entry's; pass 4 on the short path.
+    #[test]
+    fn a_short_visit_gives_the_entries_of_a_visit_with_one_step_less() {
+        let Some((cal, _)) = unit_cal() else { return };
+        let (mut m0, mut m1) = (model(25.0, 31000.0), model(25.0, 31000.0));
+        let (old, new) = (visit(&mut m0, &cal, false), visit(&mut m1, &cal, true));
+        same_blocks(&new, &old);
+        let n = new.measured / PASS_BW.len();
+        assert_eq!((new.visit.short, new.visit.short_fell), (2 * n, 0));
+        // two DAC steps in each short pass: the first read is at the code the pass before left
+        assert!(
+            [1, 2].iter().all(|&var| steps(&m1, var) == 2 * n),
+            "{:?}",
+            (1..4).map(|v| steps(&m1, v)).collect::<Vec<_>>()
+        );
+        assert!((1..4).all(|var| steps(&m0, var) >= 3 * n) && steps(&m1, 3) >= 3 * n);
+        // three stable means of two reads each
+        assert_eq!(new.visit.reads[1..3], [6 * n, 6 * n]);
+    }
+
+    /// The DAC writes of model `m` at the filter of pass `var`.
+    fn steps(m: &Model, var: usize) -> usize {
+        m.dac_writes.iter().filter(|&&f| f == pass_filters()[var]).count()
+    }
+
+    // Breaks it catches: a short pass that keeps reads the filter moved off the targets.
+    #[test]
+    fn a_short_pass_falls_back_where_the_filter_moves_the_gain() {
+        let Some((cal, _)) = unit_cal() else { return };
+        // 5 %: 1125 ADC codes at the targets
+        let passes = [(1.0, 0.0), (1.05, 0.0), (0.95, 0.0), (1.06, 0.0)];
+        let (mut m0, mut m1) = (model(25.0, 31000.0), model(25.0, 31000.0));
+        (m0.passes, m1.passes) = (passes, passes);
+        let (old, new) = (visit(&mut m0, &cal, false), visit(&mut m1, &cal, true));
+        same_blocks(&new, &old);
+        let n = new.measured / PASS_BW.len();
+        assert_eq!((new.visit.short, new.visit.short_fell), (2 * n, 2 * n));
+        let scale = |r: &Results, var: usize| entries_of(&r.blocks.iter().find(|b| b.0 == var).unwrap().2)[0].scale;
+        assert!((scale(&new, 0) / scale(&new, 1) - 1.05).abs() < 2e-3);
+    }
+
+    // Breaks it catches: a short pass that keeps the zero of the pass before where the filter moved it, or that
+    // takes a step to find it; reads near the targets not taken.
+    #[test]
+    fn a_short_pass_takes_the_zero_and_gain_the_filter_moved() {
+        let Some((cal, _)) = unit_cal() else { return };
+        // as between the passes on the unit: 0.1..0.2 % gain, a few DAC codes of zero (up to 170 ADC codes off)
+        let passes = [(1.0, 0.0), (1.002, 5.0), (0.999, 2.0), (1.0015, -4.0)];
+        let (mut m0, mut m1) = (model(25.0, 31000.0), model(25.0, 31000.0));
+        (m0.passes, m1.passes) = (passes, passes);
+        let (old, new) = (visit(&mut m0, &cal, false), visit(&mut m1, &cal, true));
+        same_blocks(&new, &old);
+        let n = new.measured / PASS_BW.len();
+        assert_eq!((new.visit.short, new.visit.short_fell), (2 * n, 0));
+        assert_eq!((steps(&m1, 1), steps(&m1, 2)), (2 * n, 2 * n));
+        let zero = |var: usize| entries_of(&new.blocks.iter().find(|b| b.0 == var).unwrap().2)[0].zero;
+        assert_eq!((zero(1) - zero(0), zero(2) - zero(0), zero(3) - zero(0)), (5, 2, -4));
     }
 
     // Breaks it catches: a switch not recorded, a trace that stops before `ms`, the filters not those of the passes.

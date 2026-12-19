@@ -318,8 +318,13 @@ fn selfcal_all(
         };
         // (prototype) --visit: the predicting entry, the four passes of a configuration in one visit
         let r = if has("--visit") {
-            let (r, fell) = sc::run_all_visit(unit, cal, adc_base, &chans, has("--zero"), &waits(x.args)?, &mut show)?;
+            let w = waits(x.args)?;
+            let short = has("--short");
+            let (r, fell) = sc::run_all_visit(unit, cal, adc_base, &chans, has("--zero"), &w, short, &mut show)?;
             println!("  visit: {} of {} entries fell back to the search", fell, r.measured);
+            let v = r.visit;
+            println!("  short: {} of {} passes went on to the predicting entry", v.short_fell, v.short);
+            println!("  reads per pass {:?}", v.reads);
             r
         } else if has("--fast") {
             let (r, fell) = sc::run_all_fast(unit, cal, adc_base, &chans, has("--zero"), &waits(x.args)?, &mut show)?;

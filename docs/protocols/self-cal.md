@@ -781,3 +781,53 @@ syncs for both backup and publication. On a later publication failure, every pre
 where possible and every rollback error is reported. Separate renames do not provide a transaction across power
 loss. A directory-sync error after publication says that the new results are visible but durability is uncertain.
 These failure paths are host-tested with injected publication errors; they are not yet verified on hardware.
+
+## 17. A faster vertical search (prototype, `oos-fpgad` only)
+
+System > Self-cal measures each configuration with the bisection search of 2.4 (`vertical_entry`). `oos-fpgad` has a
+faster search for trials; nothing else calls it. Code: `hal::dho::selfcal` (`vertical_entry_fast`, `run_all_visit`,
+`vertical_entry_short`), host model tests next to them.
+
+Hardware facts it is built on:
+- After a step of the offset DAC the IG 0 paths settle with a time constant of about 12-14 ms, IG 1..3 within a few ms
+  (verified on the unit, DHO924S CH1, 2026-12-17). The search waits tau * ln(n / 0.1) after a step of n codes, at least
+  its fixed wait, at most 400 ms.
+- The ADC code falls with the DAC code on the IG 0 paths (positive LSB) and rises on IG 1..3 (negative LSB) (verified on
+  the unit, DHO924S CH1, 2026-12-17).
+- Over the DAC window 20000..40000 each path is a straight line within 13..53 ADC codes (verified on the unit, DHO924S
+  CH1, 2026-12-17).
+- Between the four passes of a configuration only the Hz filter (AFE reg 0x2e) changes; the switch moves the gain by
+  about 0.15 % and the zero by 3..7 DAC codes, 26..35 ADC codes at the targets (verified on the unit, DHO924S,
+  2026-12-18).
+- After that switch the filters of block groups 1 and 2 settle within 45 ms, the one of group 3 only after 67..342 ms
+  (verified on the unit, DHO924S CH1, 2026-12-18).
+
+How it searches:
+- **Predicting entry** (`vertical_entry_fast`): from the table's zero code and a slope from its scale and LSB, a line
+  through two reads predicts the codes for 55268, 10268 and 32752. Each read must be within max(0.6 |slope|, 16) codes
+  of its target, the slope between the two target reads within 5 % of the line's, and the zero is stepped up to 4
+  times to within max(0.6 |slope|, 8) codes. Where a check fails the entry takes the bisection search.
+- **One visit** (`run_all_visit`): each configuration is set once (`--config-ms`); its four passes only switch the Hz
+  filter, wait `--bw-ms` and start from the pass before.
+- **Short path** (`vertical_entry_short`, passes 2 and 3): three reads at the codes of the pass before, the one the DAC
+  holds first, each within 450 ADC codes of its target; the scale comes from the two target reads. The zero is kept
+  where its read is within the predicting entry's tolerance, else taken from the line through that read; on IG 0 it
+  is confirmed with a step and a read (without that, 3 of 152 zeros were 2 codes off, verified on the unit, DHO924S
+  CH1, 2026-12-19). Pass 4 keeps the predicting entry, as its filter settles later. Where a check fails the pass takes
+  the predicting entry.
+
+```sh
+W="--config-ms 300 --dac-ms 5 --zero-ms 5 --tau-ms 15 --tau1-ms 3 --bw-ms 50"
+oos-fpgad selfcal compare [--no-table] $W             # bisection and predicting entry per configuration (R lines)
+oos-fpgad selfcal all --fast [--all-ch] $W            # the whole run with the predicting entry; --all-ch: CH1..CH4
+oos-fpgad selfcal all --visit [--short] [--all-ch] $W # one visit per configuration, with the short path
+oos-fpgad selfcal curve                               # per configuration: DAC window, settling, delays, noise
+oos-fpgad selfcal bwsettle [--ms 1000]                # the mean after a bandwidth switch, per block group
+oos-fpgad selfcal vertical --timing                   # the bisection search with the time of each stage
+```
+
+Times with those waits, inputs open (verified on the unit, DHO924S, 2026-12-17..19): CH1 1099 s with the bisection
+search, about 295 s with the predicting entry, 229..247 s with one visit and 182 s with the short path; CH1..CH4 in
+11.7 min with the short path, about 73 min with the bisection search. Against a bisection run the scales differ by a
+median of 0.02..0.03 % and the zeros by at most 1 DAC code, a few by 2 as between two bisection runs. On other units
+the facts above are assumed.

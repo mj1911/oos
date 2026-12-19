@@ -1260,22 +1260,40 @@ fn fast_try(
         return Err("the targets off the probes' line");
     }
     let scale = scale_of(cal, ch, g, (c_hi, a_hi), (c_lo, a_lo));
-    let mut zero = c_hi - ((a_hi - ADC_ZERO) * (c_hi - c_lo) as f64 / (a_hi - a_lo)).trunc() as i32;
+    let zero = c_hi - ((a_hi - ADC_ZERO) * (c_hi - c_lo) as f64 / (a_hi - a_lo)).trunc() as i32;
     let t = hw.now_ms();
-    // up to 4 steps as `vertical_entry`: one noisy read (~0.3 codes on the unit) can send a right zero one code off
+    let zero = zero_steps(hw, a, w, g[0], s2, zero)?;
+    st.zero_ms = hw.now_ms() - t;
+    st.codes = Some((c_hi, c_lo));
+    Ok(Entry { g, scale, zero })
+}
+
+/// The zero code from `zero` on, `s2` ADC codes per DAC code: up to 4 steps as `vertical_entry` (one noisy read, ~0.3
+/// codes on the unit, can send a right zero one code off), each a step, a wait and a read.
+fn zero_steps(
+    hw: &mut dyn CalHw,
+    a: &mut Afe,
+    w: &Waits,
+    ig: i32,
+    s2: f64,
+    mut zero: i32,
+) -> Result<i32, &'static str> {
     for _ in 0..4 {
         let from = a.reg(0x28) as i32;
         run(hw, a, |a, o| a.set_dac(o, zero));
-        hw.sleep_ms(w.after_step(g[0], from, zero, w.zero_ms));
-        let m = mean_stable(hw, ch).ok_or("no ADC read")?;
-        if (m - ADC_ZERO).abs() <= (0.6 * s2.abs()).max(8.0) {
-            st.zero_ms = hw.now_ms() - t;
-            st.codes = Some((c_hi, c_lo));
-            return Ok(Entry { g, scale, zero });
+        hw.sleep_ms(w.after_step(ig, from, zero, w.zero_ms));
+        let m = mean_stable(hw, a.ch).ok_or("no ADC read")?;
+        if zero_ok(m, s2) {
+            return Ok(zero);
         }
         zero -= ((m - ADC_ZERO) / s2).round() as i32;
     }
     Err("zero not reached in 4 steps")
+}
+
+/// A read at a zero code within max(0.6 |s2|, 8) ADC codes of 32752.
+fn zero_ok(m: f64, s2: f64) -> bool {
+    (m - ADC_ZERO).abs() <= (0.6 * s2.abs()).max(8.0)
 }
 
 /// The scale (nV per ADC code) of configuration `g` from its reads (code, mean) at the two targets.
@@ -1306,8 +1324,11 @@ const SHORT_PASSES: [usize; 2] = [1, 2];
 
 /// The short path of a pass after the first in a visit (prototype): the configuration is set and only the filter
 /// changed; after `w.config_ms` (the bandwidth wait) it reads at the three codes of the pass before, the one the DAC
-/// holds first (no step), and takes the scale from the two target reads and the zero from the line through the zero
-/// read, when each read is within `SHORT_BAND` of its target. `Err`: the check that failed, and the reads made.
+/// holds first (no step), and takes the scale from the two target reads, when each read is within `SHORT_BAND` of
+/// its target. The zero: the code of the pass before where its read is within the predicting entry's tolerance, else
+/// the one the line through that read gives; on the IG 0 paths that one is confirmed with a step and a read as the
+/// predicting entry's zero (without it 3 of 152 zeros were 2 codes off, verified on the unit, DHO924S CH1,
+/// 2026-12-19). `Err`: the check that failed, and the reads made.
 pub fn vertical_entry_short(
     hw: &mut dyn CalHw,
     a: &mut Afe,
@@ -1359,7 +1380,12 @@ fn short_try(
     }
     let s2 = (a_hi - a_lo) / (c_hi - c_lo) as f64;
     let scale = scale_of(cal, a.ch, g, (c_hi, a_hi), (c_lo, a_lo));
-    Ok(Entry { g, scale, zero: z - ((a_z - ADC_ZERO) / s2).round() as i32 })
+    let zero = match z - ((a_z - ADC_ZERO) / s2).round() as i32 {
+        _ if zero_ok(a_z, s2) => z,
+        zero if g[0] == 0 => zero_steps(hw, a, w, g[0], s2, zero)?,
+        zero => zero,
+    };
+    Ok(Entry { g, scale, zero })
 }
 
 /// Sets the offset DAC to `c`, waits, reads the stable mean and keeps the point.
@@ -2333,7 +2359,15 @@ mod tests {
         same_blocks(&new, &old);
         let n = new.measured / PASS_BW.len();
         assert_eq!((new.visit.short, new.visit.short_fell), (2 * n, 0));
-        assert_eq!((steps(&m1, 1), steps(&m1, 2)), (2 * n, 2 * n));
+        // where the zero moved, a step to the new one and a read on the IG 0 paths (2 codes off without it on the
+        // unit, 2026-12-19), none on the others
+        let mut list: Vec<[i32; 7]> = (0..4).flat_map(|var| entries_of(&cal.block(var, 0))).map(|e| e.g).collect();
+        list.sort();
+        list.dedup();
+        assert_eq!(list.len(), n);
+        let ig0 = list.iter().filter(|g| g[0] == 0).count();
+        assert!(ig0 > 0 && ig0 < n);
+        assert_eq!((steps(&m1, 1), steps(&m1, 2)), (2 * n + ig0, 2 * n + ig0));
         let zero = |var: usize| entries_of(&new.blocks.iter().find(|b| b.0 == var).unwrap().2)[0].zero;
         assert_eq!((zero(1) - zero(0), zero(2) - zero(0), zero(3) - zero(0)), (5, 2, -4));
     }

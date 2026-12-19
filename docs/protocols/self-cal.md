@@ -711,9 +711,11 @@ Volatile writes only:
 6. Two DAC levels (55268 / 10268 targets) at the cal set-up with the stored trims: span spread across cores should be <=
    ~64 codes if the stored gains are still valid. The spread at 32768 shows the offset drift.
 
-## 15. OOS ADC core calibration (host-tested only)
+## 15. OOS ADC core calibration
 
-`hal::dho::selfcal::adc_cores` follows 14.3/14.5/14.6 with these differences (not yet verified on hardware):
+`hal::dho::selfcal::adc_cores` follows 14.3/14.5/14.6 with these differences. The whole stage ran on the unit (the
+last item says how); the tables it makes were not yet used for an acquisition, and where an item says nothing else it
+is not yet verified on hardware:
 - The core order is detected in the normal acquisition state, in single-channel mode of the first channel. 0x1004 bit 0 is
   never set (read-back on the unit: 0x1004 = 0x04008000, bit 0 = 0).
 - The fine gains (0x1058) are set to 0, their payload fields are cleared, and the correction is by the core gains only.

@@ -188,6 +188,99 @@ mod tests {
         assert_eq!(Ui::results_pitch(73), 42, "statistics stay available for large selections");
     }
 
+    /// A floating measurement card starts under the top bar at the right edge, and a dragged card or eye pane stops at
+    /// the edges of the screen and at the top of the bottom bar that is selected, on the panel and on monitors.
+    #[test]
+    fn floating_cards_start_and_stop_at_the_bars_of_the_screen() {
+        let screens = [(1024, 600), (1280, 720), (1366, 768), (1920, 1080), (2560, 1440)];
+        for (scr, compact) in screens.into_iter().flat_map(|(w, h)| [false, true].map(|c| (Screen { w, h }, c))) {
+            let what = format!("{}x{} compact {compact}", scr.w, scr.h);
+            let mut ui = mixed();
+            (ui.scr, ui.m.bar_compact) = (scr, compact);
+            ui.relayout();
+            let bar = ui.frame().bottom.y;
+            assert_eq!(bar, scr.h - if compact { BOTTOM_H } else { METRICS.bottom_h }, "{what}");
+            ui.workspace_action(Action::MeasureFloat);
+            assert_eq!(ui.workspace.measure_float, Some((scr.w - RESULTS_W - 28, TOP.h + 32)), "{what}");
+            ui.m.view = AView::Eye;
+            ui.workspace.eye_float = Some(Rect::new(360, 100, 620, 360));
+            ui.relayout();
+            for panel in [Panel::Measurements, Panel::Eye] {
+                for far in [5000, -5000] {
+                    if panel == Panel::Measurements {
+                        ui.workspace_action(Action::MeasureFloat);
+                    }
+                    let r = if panel == Panel::Eye { ui.eye_pane_rect() } else { ui.results_rects().unwrap().0 };
+                    let (x, y) = (r.x + 20, r.y + 12);
+                    ui.workspace.popup = None;
+                    assert!(ui.workspace_touch(Phase::Down, x, y), "{what}");
+                    let r = ui.workspace.gesture.unwrap().origin;
+                    ui.workspace_touch(Phase::Move, x + far, y + far);
+                    // where the drag holds it (letting go at an edge docks the measurement card)
+                    let (x, y, w, h) = match panel {
+                        Panel::Eye => ui.workspace.eye_float.map(|e| (e.x, e.y, e.w, e.h)).unwrap(),
+                        _ => ui.workspace.measure_float.map(|(x, y)| (x, y, r.w, r.h)).unwrap(),
+                    };
+                    ui.workspace_touch(Phase::Up, x + far, y + far);
+                    let want = if far > 0 { (scr.w - w, bar - h) } else { (0, TOP.h) };
+                    assert_eq!((x, y), want, "{what}: {} dragged by {far}", panel == Panel::Eye);
+                }
+            }
+        }
+    }
+
+    /// #1227: the bottom bar, the docked or floating measurement card, zoom and full screen follow the screen they are
+    /// laid out for (Display > HDMI = Layout at the monitor's size), not the panel's 1024 x 600.
+    #[test]
+    fn bottom_bar_and_what_keeps_clear_of_it_follow_the_screen() {
+        for scr in [Screen::PANEL, Screen { w: 1920, h: 1080 }] {
+            for compact in [false, true] {
+                let what = format!("{}x{} compact {compact}", scr.w, scr.h);
+                let mut ui = mixed();
+                ui.m.bar_compact = compact;
+                // the monitor's picture: the panel stays the screen, the view pass lays out for the canvas
+                let mut cv = Canvas::new(scr.w, scr.h);
+                ui.render_view(&mut cv);
+                ui.scr = scr;
+                ui.relayout();
+                let (top, bar) = (ui.frame().top.bottom(), ui.frame().bottom);
+                assert_eq!((bar.x, bar.right(), bar.bottom()), (0, scr.w, scr.h), "{what}");
+                if compact {
+                    assert_eq!(cv.px[(bar.y * scr.w + scr.w / 2) as usize], LINE, "{what}: the bar's top line");
+                }
+                let (chs, time, trig) = ui.cards();
+                let (la, gen) = ui.aux_cards();
+                let parts = chs.into_iter().filter(|r| r.w > 0).chain([ui.menu_btn(), time, trig]).chain(la).chain(gen);
+                for r in parts.chain(ui.source_pills().into_iter().map(|p| p.1)) {
+                    assert!(r.y >= bar.y && r.bottom() <= bar.bottom() && r.right() <= bar.right(), "{what}: {r:?}");
+                }
+                assert!(ui.plot.grid.y >= top && ui.plot.grid.bottom() <= bar.y, "{what}: {:?}", ui.plot.grid);
+                let inside = |ui: &Ui| {
+                    let (header, body) = ui.results_rects().unwrap();
+                    header.x >= 0 && header.right() <= scr.w && header.y >= top && body.bottom() <= bar.y
+                };
+                ui.workspace_action(Action::MeasureFloat);
+                assert!(inside(&ui), "{what}: floating card");
+                for dock in StripDock::ALL {
+                    ui.workspace_action(Action::MeasureDock(dock));
+                    assert!(inside(&ui), "{what}: card docked {dock:?}");
+                }
+                ui.workspace.measure_float = Some((scr.w - 40, scr.h - 30));
+                assert!(inside(&ui), "{what}: card pushed into the corner");
+                ui.set_zoom(true);
+                let (grid, readout) = (ui.plot.grid, ui.zoom_readout());
+                assert!(grid.bottom() <= bar.y && readout.bottom() <= grid.bottom(), "{what}: zoom {grid:?}");
+                ui.full.on = true;
+                assert_eq!((ui.plot_top(), ui.plot_bottom()), (0, scr.h), "{what}: full screen");
+                ui.full.on = false;
+                if compact {
+                    ui.workspace_footer_tap(ui.menu_btn().x + 5, ui.menu_btn().y + 5);
+                    assert!(ui.menu_open, "{what}: Menu of the compact bar");
+                }
+            }
+        }
+    }
+
     #[test]
     fn context_and_visible_zoom_reset_have_the_same_distinct_close_behavior() {
         let mut ui = mixed();
@@ -845,9 +938,15 @@ impl Ui {
         self.relayout();
         self.dirty_map = true;
     }
+    /// The Sources button after Menu in the compact bar, where the frame of the screen puts the bar.
+    fn sources_btn(&self) -> Rect {
+        let b = self.frame().bottom;
+        Rect::new(b.x + 56, b.y + 3, 64, 30)
+    }
     pub(super) fn footer_rects(&self) -> (Rect, Rect, Rect, Rect, Option<Rect>, Option<Rect>, Rect) {
-        let y = BOTTOM.y + 3;
-        let mut right = W - 4;
+        let b = self.frame().bottom;
+        let y = b.y + 3;
+        let mut right = b.right() - 4;
         let panel = self.workspace.desktop_panel.map(|_| {
             right -= 48;
             let r = Rect::new(right, y, 46, 30);
@@ -868,7 +967,7 @@ impl Ui {
         right -= 124;
         let overlay = Rect::new(right, y, 58, 30);
         let stacked = Rect::new(right + 62, y, 58, 30);
-        (overlay, stacked, time, trigger, live, panel, Rect::new(126, y, (right - 132).max(0), 30))
+        (overlay, stacked, time, trigger, live, panel, Rect::new(b.x + 126, y, (right - b.x - 132).max(0), 30))
     }
     /// Sources that get a pill: every live channel and every loaded or selected reference.
     fn pill_sources(&self) -> Vec<WaveId> {
@@ -919,7 +1018,7 @@ impl Ui {
         Some((total - count, Rect::new(r.x + count as i32 * width, r.y, width - 4, r.h)))
     }
     pub(super) fn compact_cards(&self) -> Cards {
-        let mut ch = [Rect::new(0, BOTTOM.y, 0, 30); NCH];
+        let mut ch = [Rect::new(0, self.frame().bottom.y, 0, 30); NCH];
         for (id, rect) in self.source_pills() {
             if let WaveId::Ch(c) = id {
                 ch[c] = rect;
@@ -929,14 +1028,15 @@ impl Ui {
         Cards { ch, la: None, gen: None, time, trig }
     }
     pub(super) fn draw_workspace_footer(&self, cv: &mut Canvas) {
-        cv.fill(BOTTOM, BAR);
-        cv.hline(0, W - 1, BOTTOM.y, LINE);
+        let b = self.frame().bottom;
+        cv.fill(b, BAR);
+        cv.hline(b.x, b.right() - 1, b.y, LINE);
         let draw = |cv: &mut Canvas, r, label: &str, on| {
             btn(cv, r, BTN, if on { ACCENT } else { BTN_BORDER });
             cv.text_in(&self.fonts().s, r, 1, label, if on { ACCENT } else { TEXT });
         };
-        draw(cv, Self::MENU_BTN, if self.m.touch_lock { "Unlock" } else { "Menu" }, false);
-        draw(cv, Rect::new(56, BOTTOM.y + 3, 64, 30), "Sources", false);
+        draw(cv, self.menu_btn(), if self.m.touch_lock { "Unlock" } else { "Menu" }, false);
+        draw(cv, self.sources_btn(), "Sources", false);
         for (id, rect) in self.source_pills() {
             let (label, selected) = match id {
                 WaveId::Ch(c) => (format!("CH{}", c + 1), self.selected_workspace_source() == Some(id)),
@@ -964,10 +1064,11 @@ impl Ui {
         }
     }
     pub(super) fn workspace_footer_tap(&mut self, x: i32, y: i32) -> bool {
-        if !BOTTOM.contains(x, y) {
+        let bar_y = self.frame().bottom.y;
+        if !self.frame().bottom.contains(x, y) {
             return false;
         }
-        if Self::MENU_BTN.contains(x, y) {
+        if self.menu_btn().contains(x, y) {
             if self.m.touch_lock {
                 self.key(key::TOUCHLOCK);
             } else {
@@ -975,8 +1076,8 @@ impl Ui {
             }
             return true;
         }
-        if Rect::new(56, BOTTOM.y + 3, 64, 30).contains(x, y) {
-            self.open_sources(x, BOTTOM.y);
+        if self.sources_btn().contains(x, y) {
+            self.open_sources(x, bar_y);
             return true;
         }
         for (id, rect) in self.source_pills() {
@@ -992,7 +1093,7 @@ impl Ui {
         }
         if let Some((_, rect)) = self.source_overflow() {
             if rect.contains(x, y) {
-                self.open_sources(rect.x, BOTTOM.y);
+                self.open_sources(rect.x, bar_y);
                 return true;
             }
         }
@@ -1137,7 +1238,7 @@ impl Ui {
         match action {
             Action::Overlay => self.trace_mode(false),
             Action::Stacked => self.trace_mode(true),
-            Action::Sources => self.open_sources(56, BOTTOM.y),
+            Action::Sources => self.open_sources(self.sources_btn().x, self.frame().bottom.y),
             Action::Source(WaveId::Ch(c)) => {
                 if self.m.ch[c].on && self.trace_sources().len() <= 1 {
                     self.toast("Keep one source on");
@@ -1218,7 +1319,7 @@ impl Ui {
                 self.relayout();
             }
             Action::MeasureFloat => {
-                self.workspace.measure_float = Some((W - RESULTS_W - 28, TOP.h + 32));
+                self.workspace.measure_float = Some((self.scr.w - RESULTS_W - 28, self.frame().top.bottom() + 32));
                 self.workspace.measure_docked = false;
                 self.results.on = true;
                 self.results.folded = false;
@@ -1379,12 +1480,15 @@ impl Ui {
                     return gesture.panel != Panel::Plot;
                 }
                 let r = gesture.origin;
-                let left = (r.x + x - gesture.x).clamp(0, W - r.w.min(W));
-                let top = (r.y + y - gesture.y).clamp(TOP.h, (BOTTOM.y - r.h.min(BOTTOM.y - TOP.h)).max(TOP.h));
+                // between the top bar and the bottom bar of this screen, the cards or the compact one
+                let f = self.frame();
+                let (w, top_h, bottom) = (self.scr.w, f.top.bottom(), f.bottom.y);
+                let left = (r.x + x - gesture.x).clamp(0, w - r.w.min(w));
+                let top = (r.y + y - gesture.y).clamp(top_h, (bottom - r.h.min(bottom - top_h)).max(top_h));
                 match gesture.panel {
                     Panel::Eye => {
                         self.workspace.eye_float =
-                            Some(Rect::new(left, top, r.w.clamp(320, W), r.h.max(180).min(BOTTOM.y - top)));
+                            Some(Rect::new(left, top, r.w.clamp(320, w), r.h.max(180).min(bottom - top)));
                         self.relayout();
                     }
                     Panel::Measurements => {

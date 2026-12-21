@@ -187,6 +187,12 @@ Results: the 20 ints per channel of `cal_afe_zero.hex` (`afe-settings.md` 1.3/3.
 
 ### 3.1 Sequence
 
+0. Read the chip's own buffer trim word: efuse word 0x63, the word the AFE init writes to r33 (`afe-spi.md`, init
+   steps 3 and 4: `0x33 <- e63`), with the read sequence of the init, then r2a and r2b written back to their words
+   from before the read (`read_efuse`). Nothing else holds the word: the chip answers a read of r33 with a status
+   pattern only, and the AFE shadows of a running OOS are built at the hand-over without r2f..r34 (oos-ui's self-cal
+   and `oos-fpgad selfcal` both start from `seq::State::handover`), so the same read works after a cold start by OOS,
+   a stock start or a kexec. The read on a configured AFE instead of in the init is not yet verified on hardware.
 1. ADC mode of the channel; `dac_enable(ch, 0)` (r27 bits 15/7 = 0, offset DAC off);
    **gear GPIO low** (the only place gear 0 is used); `cz_buf(ch, 8, 8)` (r33[7:0] = 0x88 = its init value, W(33)).
 2. Three configurations: nominal 1 mV/div (IG 0, VGA 0, ATT 2, SGA 0, SGAR 0, MUX 3, MUXR 1), 41.3 mV/div (IG 0, VGA 1,
@@ -197,6 +203,10 @@ Results: the 20 ints per channel of `cal_afe_zero.hex` (`afe-settings.md` 1.3/3.
    - else stop with an error.
    Wait 1 s.
 3. Gear GPIO high, `dac_enable(ch, 1)`. There is no measurement-based failure.
+4. Write r33 back as a whole word: the word of step 0. This also happens when the item stops early (cancel, unexpected input mode). Without it the
+   chip stays at 0x88 and every zero code the vertical passes measure afterwards fits that session only: a start
+   after the run rebuilds r33 from the efuse and shows the zero about +0.19 div away (issue #1225, measured on a
+   DHO804; not yet verified on the DHO924S).
 
 Which result slot a step fills depends on the type and, for type 0, on the VGA gain (r29[9:8]: 0 -> 25, 1 -> 2.5 in mode
 0x4000):
@@ -253,11 +263,13 @@ Primitive details (names of `hal::dho::afe::Afe`):
 | `comp_trim` | r07[6:0] = v, W(07) |
 | `vga_output(ch, sel)` | mode 0x4000: r29[3:0] = sel ? 0 : 1, W(29) |
 | `cz_buf(ch, a, b)` | r33[7:0] = a \| b << 4, W(33) |
+| `buf_word(ch, w)` | r33 = w (the whole word), W(33): the restore of 3.1 step 4 |
+| `read_efuse(ch, addr)` | the efuse read of `afe-spi.md` init step 3 for one word, then W(2a), W(2b) with their words from before: 3.1 step 0 |
 
 Side effects of the sequence: r23 bit 13 stays set, r26[15:11] ends as 0b00010 (init 0x3200 has bit 13 set), r29[3:0] ends at
 0/1 (init 2), r2a keeps 0x160 + the last input select, r07[6:0] keeps the comparator trim. Whether these matter in normal
 operation is not known. OOS runs the zero calibration on a copy of the AFE shadows and does not restore these bits
-explicitly.
+explicitly (r33 is the exception: step 4 of 3.1 writes it back).
 
 ## 4. ADC gain & offset - summary
 

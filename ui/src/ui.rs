@@ -142,6 +142,7 @@ pub const H: i32 = PANEL_H;
 pub const TOP: Rect = Rect::new(0, 0, W, METRICS.top_h);
 #[cfg(test)]
 const PLOT_Y: i32 = TOP.h;
+#[cfg(test)]
 pub const BOTTOM: Rect = Rect::new(0, H - BOTTOM_H, W, BOTTOM_H);
 /// The normal text size's `Lay::results_w` and `Lay::strip_row`, for the same code.
 const RESULTS_W: i32 = LAYS[0].results_w;

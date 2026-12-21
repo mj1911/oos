@@ -57,6 +57,10 @@ efuse targets: 57: 0x5980, 60: 0, 61: 0, 62: 0xc000, 63: 0x88, 64: 9.
 
 The efuse words differ per chip and read back repeatably (verified on the unit).
 
+OOS reads one word again on a running AFE: word 0x63 at the start of the AFE zero item of the self-calibration
+(`self-cal.md` 3.1 step 0), with step 3 for that word alone, then r2a and r2b written back to the words they had before
+the read. That this read on a configured AFE gives the same word as in the init is not yet verified on hardware.
+
 ## Register level, notes
 
 - Registers are addressed by a byte and carry 16-bit values.

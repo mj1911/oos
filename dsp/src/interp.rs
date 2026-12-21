@@ -9,6 +9,9 @@ use crate::codes::{volt, Lane, Scale};
 use crate::kernels::{self, Kernels};
 use std::ops::Range;
 
+mod each;
+pub use each::{linear_each, means_each};
+
 /// Linear interpolation at fractional index `x` (None outside the samples or on a non-finite neighbour).
 pub fn linear(v: &[f32], x: f64) -> Option<f32> {
     linear_from(v.len(), x, |i| v[i])

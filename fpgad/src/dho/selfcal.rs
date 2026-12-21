@@ -379,6 +379,7 @@ fn selfcal_zero(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::Insta
     let has = |k: &str| flag(x.args, k);
     let (ch, cal, rigol) = (x.ch, x.cal, x.rigol);
     let z = sc::afe_zero(hw, a, cal.zero_trims(ch))?;
+    println!("  r33 back to {:#06x} (efuse word {:#x})", a.reg(0x33), afe::EFUSE_BUF);
     println!("  new  {:?}\n  table {:?}  ({:.1} s)", z, cal.zero_trims(ch), t0.elapsed().as_secs_f64());
     if has("--save") {
         let (b, from) = calfile::current_in("cal_afe_zero.hex", &x.sel.dir, rigol).ok_or("no cal_afe_zero.hex")?;

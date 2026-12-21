@@ -242,6 +242,14 @@ impl Ui {
         cv.no_clip();
     }
 
+    /// Whether the level marker of trigger source `c` goes into the window being drawn: its channel's window. In
+    /// Stacked a source that is off (acquired hidden for the trigger, #1185) has no lane, and every lane is the axis of
+    /// another source, where its level would point nowhere (the trigger card shows it), so it only goes into a plot that
+    /// has no lane of a source, as in Overlay.
+    fn trigger_marker_here(&self, c: usize) -> bool {
+        self.shows(c) || (self.stacked() && self.trace_sources().is_empty())
+    }
+
     pub(super) fn draw_markers(&self, cv: &mut Canvas) {
         let f = self.fonts();
         let a = self.plot.area;
@@ -259,13 +267,13 @@ impl Ui {
         }
         // trigger level marker at the right edge of the grid, its value next to it. Not with AC or LF reject trigger
         // coupling: the level then counts from the signal's mean, a mark at that level in volts would point nowhere
-        // (the trigger card shows the level)
+        // (the trigger card shows the level). Also for a source that is off: it is acquired for the trigger all the
+        // same (trigger.md 2.4), and its level still counts (#1185)
         let ts = self.m.trig_src;
         let lvl = self.trig_level_shown();
         let filtered = matches!(self.m.trig_coupling(), TrigCoup::Ac | TrigCoup::LfReject);
         if self.m.trig_ref.is_none()
-            && self.m.ch[ts].on
-            && self.shows(ts)
+            && self.trigger_marker_here(ts)
             && self.m.trig_line().is_none()
             && !filtered
             && self.trigger_absolute_level_visible(false)
@@ -293,10 +301,7 @@ impl Ui {
         if let Some((c, tag)) = c2 {
             let secondary = matches!(t, TrigType::Delay | TrigType::SetupHold);
             let source = if secondary { self.m.trigger_wave2() } else { self.m.trigger_wave() };
-            if source == WaveId::Ch(c)
-                && self.m.ch[c].on
-                && self.shows(c)
-                && self.trigger_absolute_level_visible(secondary)
+            if source == WaveId::Ch(c) && self.trigger_marker_here(c) && self.trigger_absolute_level_visible(secondary)
             {
                 let y =
                     self.y_of_volts(c, self.m.trig_level2).clamp(a.y + (a.h / 2).min(9), a.y + a.h - (a.h / 2).min(9));
@@ -718,6 +723,65 @@ mod sample_marks_tests {
                 (d - spacing / 2.0).abs() < spacing / 4.0,
                 "frame {frame}: the marks moved {d:.1} px, {spacing:.1} apart"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod trigger_marker_tests {
+    use super::*;
+
+    /// The pixels of the level markers' column at the right edge of the grid (in Stacked: of the first lane), with
+    /// the trigger on CH2 and CH2 `on`, after `setup`.
+    fn level_column(t: TrigType, on: bool, setup: impl FnOnce(&mut Ui)) -> Vec<Rgb> {
+        let mut ui = crate::ui::testkit::fresh(false, 1);
+        (ui.m.trig_type, ui.m.trig_src, ui.m.trig_ref) = (t, 1, None);
+        (ui.m.trig_level, ui.m.trig_level2, ui.m.ch[1].on) = (0.3, -0.3, on);
+        setup(&mut ui);
+        ui.relayout();
+        (ui.plot.cur_win, ui.plot.area) = (0, ui.plot.wins[0]);
+        let mut cv = Canvas::new(PANEL_W, PANEL_H);
+        ui.draw_markers(&mut cv);
+        let a = ui.plot.area;
+        (a.y..a.y + a.h)
+            .flat_map(|y| (a.x + a.w - MARK_W..a.x + a.w).map(move |x| (x, y)))
+            .map(|(x, y)| cv.px[(y * PANEL_W + x) as usize])
+            .collect()
+    }
+
+    // Break it catches (#1185): the level marker of a trigger source that is off left out, while the source is
+    // acquired for the trigger all the same and its level still counts; for the second level (Slope) as for the first
+    #[test]
+    fn a_trigger_source_that_is_off_keeps_its_level_markers() {
+        for t in [TrigType::Edge, TrigType::Slope] {
+            let (on, off) = (level_column(t, true, |_| ()), level_column(t, false, |_| ()));
+            assert!(on.contains(&ACCENT), "{t:?}: the marker with CH2 on");
+            assert!(on == off, "{t:?}: the same markers with CH2 off");
+        }
+    }
+
+    // Break it catches (#1185, Stacked): only the sources that are on get a lane, each on its own scale. The level of
+    // a source that is off drawn in another source's lane (CH1 at another scale than CH2) points at a height that
+    // means nothing there; with no lane of a source it is drawn as in Overlay
+    #[test]
+    fn in_stacked_an_off_trigger_source_marks_no_lane_of_another_source() {
+        let stacked = |ch1: bool| {
+            move |ui: &mut Ui| {
+                ui.workspace.stacked = true;
+                ui.m.ch[0].on = ch1;
+                (ui.m.ch[0].vscale, ui.m.ch[1].vscale) = (ui.m.ch[1].vscale + 2, ui.m.ch[1].vscale);
+                (ui.m.ch[0].offset, ui.m.ch[1].offset) = (-0.5, 0.0);
+            }
+        };
+        for t in [TrigType::Edge, TrigType::Slope] {
+            let lower = mix(BG, ACCENT, 170);
+            let foreign = level_column(t, false, stacked(true));
+            assert!(!foreign.contains(&ACCENT) && !foreign.contains(&lower), "{t:?}: no marker in CH1's lane");
+            let own = level_column(t, true, stacked(true));
+            assert!(!own.contains(&ACCENT), "{t:?}: with CH2 on its marker is in its own lane, not CH1's");
+            let empty = level_column(t, false, stacked(false));
+            assert!(empty.contains(&ACCENT), "{t:?}: the marker with no lane of a source");
+            assert!(t != TrigType::Slope || empty.contains(&lower), "{t:?}: the lower level's marker too");
         }
     }
 }

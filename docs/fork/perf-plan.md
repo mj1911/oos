@@ -308,6 +308,17 @@ compress.md "Where it gains"); that rule's own unit run is pending.
   Before this change (`spans` alone), host: the kernel 12.6 -> 7.6 us a channel (`perf_guard_line_spans`), the four
   channels' `draw_ex` 79 -> 39 us and the record 91 -> 51 us. That step alone was not measured on the unit: the
   division and the branches it removes are not cheaper on an A53, so a gain there was expected, not known.
+  A frame drawn as its record (High res, Peak below the full rate: `wave::drawn_as_record`) is drawn by
+  `wave::draw_record`: the record's points into buffers kept per thread, without the copy of the frame and the record
+  around them. The points of the channels of one length come together (`oos_dsp::interp::linear_each` where a point
+  has fewer than two samples, `means_each` for High res above that): a place's index and fraction, or its window, once
+  for all channels, a point checks its samples only where its value is not finite, and the High res sums of four
+  channels (or of the next points of fewer) run side by side, each in its order. The same points bit for bit
+  (`linear_each_is_linear_of_each_channel_bit_for_bit`, `means_each_is_the_in_order_mean_of_each_channel_bit_for_bit`,
+  `the_points_are_the_one_channel_loops_bit_for_bit`, `draw_record_draws_the_picture_of_the_record`). Host (M1,
+  release, the fast path's record of a frame): 4 channels 1 us/div High res (0.87 samples a point) `to_record`
+  20.2 -> 13.1 us and the frame drawn 49.6 -> 40.1 us; 4 channels 10 us/div 140 -> 63 us and 189 -> 98 us; 1 channel
+  1 us/div 21.5 -> 14.4 us; 1 channel 10 us/div 61 -> 27 us (a scratch bench of the record route; the ignored `perf_guard_record_points` keeps only the ratios, the channels together 0.59 and 0.42 of the one-channel loops).
 - 1, batch pipeline (`drawpipe.rs`), the only draw path of the hardware since 2026-11-18 (ADR 0059; the default since
   2026-11-16, ADR 0029). Until then `acq.pipeline` in system.conf, `OOS_PIPELINE`, Acquire > Draw path and
   `:SYSTem:PIPeline` chose between it and the frames path (every frame through the UI queue, the workers off), which the

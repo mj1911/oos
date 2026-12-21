@@ -233,13 +233,7 @@ impl Ui {
                 // channels first, then D0..D15
                 let n = n_ch();
                 let i = self.m.trig_line().map_or(self.m.trig_src, |l| n + l as usize) as i32;
-                let k = (i + d).rem_euclid((n + 16) as i32) as usize;
-                if k < n {
-                    (self.m.trig_src, self.m.trig_la) = (k, None);
-                } else {
-                    self.m.trig_la = Some((k - n) as u8);
-                }
-                self.settings_changed();
+                self.la_trig_select((i + d).rem_euclid((n + 16) as i32) as usize);
                 return true;
             }
             Item::DecSrc | Item::DecSrc2 | Item::DecCs | Item::DecSrc4 if self.m.dec_on_la() => {
@@ -282,6 +276,30 @@ impl Ui {
             _ => return false,
         }
         self.settings_changed();
+        true
+    }
+
+    /// Entry `k` of the LA trigger source list (channels first, then D0..D15), through the selector that leaves a
+    /// reference.
+    fn la_trig_select(&mut self, k: usize) {
+        let n = n_ch();
+        let accepted =
+            if k < n { self.set_trigger_source(WaveId::Ch(k), false) } else { self.set_trigger_line((k - n) as u8) };
+        if accepted {
+            self.settings_changed();
+        }
+    }
+
+    /// A trigger source picked from the LA list (touch or keys in the picker) goes straight to that entry: from a
+    /// reference, which the list does not hold, stepping could not find it. False where the LA list is not offered.
+    pub(super) fn la_pick(&mut self, it: Item, want: &str) -> bool {
+        if it != Item::TrigSrc || !self.m.trig_la_ok() {
+            return false;
+        }
+        let k = self.la_options(it).and_then(|o| o.iter().position(|o| o == want));
+        if let Some(k) = k.filter(|_| self.value(it) != want) {
+            self.la_trig_select(k);
+        }
         true
     }
 

@@ -9,6 +9,7 @@ use crate::board::{Board, Frame};
 use crate::model::*;
 use crate::platform::Platform;
 use oos_dsp::edges::near::EdgeSeek;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The level the software trigger looks for on the samples of the source: the set level, and with AC or LF-reject
@@ -350,6 +351,12 @@ pub fn places<R>(t_first: f64, dt: f64, sample_dt: f64, n: usize, f: impl FnOnce
 /// Turns the latest frame into a screen record: software trigger (oos-dsp) closest to the hardware trigger point,
 /// then the screen window (`n` points over `window` s from `t_first` relative to the trigger) by linear interpolation.
 pub fn to_record(f: &Arc<Frame>, m: &Model, n: usize, window: f64, t_first: f64) -> crate::wave::Record {
+    let (ti, found) = record_ti(f, m, n, window, t_first);
+    resample(f, m, n, window, t_first, ti, Taken::now(f, m, found))
+}
+
+/// The trigger point of `to_record` as a fractional sample index of `f`, and whether the software trigger found one.
+fn record_ti(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> (f64, bool) {
     let found = trigger_point(f, m, n, window, t_first);
     // roll: right-aligned like a chart recorder, the start of the stream may be left of the buffer (blank)
     let ti = if f.roll {
@@ -361,7 +368,33 @@ pub fn to_record(f: &Arc<Frame>, m: &Model, n: usize, window: f64, t_first: f64)
     } else {
         found.unwrap_or(f.pre as f64)
     };
-    resample(f, m, n, window, t_first, ti, Taken::now(f, m, found.is_some()))
+    (ti, found.is_some())
+}
+
+thread_local! {
+    /// The points of `draw_record`, kept per thread
+    static POINTS: std::cell::RefCell<[Vec<f32>; NCH]> = std::cell::RefCell::new(Default::default());
+}
+
+/// Frame `f` drawn into `ph` with weight `wgt` as its screen record (`to_record` with 3600 points over the screen, then
+/// `Phosphor::draw_ex` of each channel that is on), as the fast path draws a frame it does not draw from its samples
+/// (`drawn_as_record`): the same points and pixels, without a copy of the frame and a record around them (the points
+/// go into buffers kept per thread). Returns whether the software trigger found the frame's trigger; `drew[c]` gets
+/// the rows of channel `c`'s map it drew.
+pub fn draw_record(ph: &mut super::Phosphor, m: &Model, f: &Frame, wgt: u16, drew: &mut [Range<usize>; NCH]) -> bool {
+    let n = crate::sparse::POINTS;
+    let window = m.time_per_div() as f64 * HDIV as f64;
+    let t_first = m.delay as f64 - window / 2.0;
+    let (ti, found) = record_ti(f, m, n, window, t_first);
+    POINTS.with(|p| {
+        let p = &mut *p.borrow_mut();
+        let pairs = points_into(f, m, (n, window, t_first), ti, Taken::now(f, m, found), p);
+        for c in (0..NCH).filter(|&c| m.ch[c].on && !p[c].is_empty()) {
+            let view = (m.time_per_div(), m.delay);
+            drew[c] = ph.draw_ex(c, m, view, t_first, window / n as f64, &p[c], wgt, None, pairs);
+        }
+    });
+    found
 }
 
 /// Rebuild a display window from the retained acquisition without retriggering.
@@ -377,91 +410,9 @@ pub fn resample(
 ) -> crate::wave::Record {
     let len = f.ch.iter().map(|v| v.len()).max().unwrap_or(0);
     let dt = window / n.max(1) as f64;
-    // several samples per point and no averaging: the points become min/max pairs (the peak-detect branch below)
-    // a Peak detect frame below the full rate holds minimum and maximum in turn (`frame_peak`): pairs at any number of
-    // samples a point, or the points would interpolate between a minimum and a maximum (and miss a spike between
-    // two points)
-    // Average point-samples a frame of samples at any density: the mean of min/max pairs is a band as wide as the
-    // noise, not a thin trace (above the points' Nyquist rate a signal aliases). That the stock firmware's Average
-    // does the same is assumed, not yet verified on hardware. The pairs of an envelope (FPGA compression) stay pairs.
-    // Whether the frame was taken in Average comes with it (`Taken::points`), not from the mode now: a capture taken
-    // in Normal or Peak and drawn again in STOP after a switch to Average keeps its pairs. The same for Peak
-    // (`Taken::peak`): a Peak capture drawn again after a switch to another mode keeps its pairs at any density, and a
-    // Normal capture below two samples a point drawn again in Peak gets none it does not hold (a denser one gets
-    // them by its density, in any mode); High res does not average its minima and maxima
     let peak = taken.peak;
-    let hires = m.acq == AcqMode::HiRes && !peak;
-    let pairs = (dt / f.dt >= 2.0 || peak) && !hires && !taken.points;
     let mut ch: [Vec<f32>; NCH] = Default::default();
-    for c in 0..NCH {
-        let v = &f.ch[c];
-        if v.len() < 2 {
-            continue;
-        }
-        let per = dt / f.dt; // samples per output point
-        let sparse = !f.envelope && f.dt > 2.0 * dt;
-        if per >= 2.0 && hires {
-            // high res: the mean of the samples behind each point. A software mode: the hardware has no such filter,
-            // so it only gains where the record holds more samples than the screen has points.
-            ch[c] = (0..n)
-                .map(|k| {
-                    let x = ti + (t_first + (k as f64 + 0.5) * dt) / f.dt;
-                    let a = (x - per / 2.0).max(0.0) as usize;
-                    let b = ((x + per / 2.0).ceil().max(0.0) as usize).min(v.len());
-                    let s = v[a.min(b)..b].iter().filter(|y| y.is_finite());
-                    let (sum, cnt) = s.fold((0.0f64, 0u32), |(t, n), &y| (t + y as f64, n + 1));
-                    if cnt > 0 {
-                        (sum / cnt as f64) as f32
-                    } else {
-                        f32::NAN
-                    }
-                })
-                .collect();
-            continue;
-        }
-        if pairs {
-            // dense views (several samples per screen point): peak detect. Points 2j and 2j+1 share one span (two
-            // output points wide); 2j gets its minimum, 2j+1 its maximum, so noise and one-sample spikes stay
-            // visible like on the stock display. One pass per pair.
-            let mut out = vec![f32::NAN; n];
-            // a Peak frame's span holds at least one minimum and one maximum, also with fewer samples than points
-            let per = if peak { per.max(1.0) } else { per };
-            for j in 0..n.div_ceil(2) {
-                let xm = ti + (t_first + (2 * j) as f64 * dt + 0.5 * dt) / f.dt;
-                if xm < -per || xm >= v.len() as f64 + per {
-                    continue;
-                }
-                let a = (xm - per).max(0.0) as usize;
-                let b = ((xm + per).ceil() as usize).min(v.len());
-                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-                for &y in v[a.min(b)..b].iter().filter(|y| y.is_finite()) {
-                    lo = lo.min(y);
-                    hi = hi.max(y);
-                }
-                if lo <= hi {
-                    out[2 * j] = lo;
-                    if 2 * j + 1 < n {
-                        out[2 * j + 1] = hi;
-                    }
-                }
-            }
-            ch[c] = out;
-            continue;
-        }
-        // sparse views (less than one sample per two screen points, fast time bases): windowed sinc like the stock
-        // "Auto" interpolation; otherwise linear
-        if sparse {
-            let mut out = Vec::with_capacity(n);
-            let kernels = crate::board::board().kernels();
-            oos_dsp::interp::lanczos8_fixed_with(kernels, v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
-            ch[c] = out;
-            continue;
-        }
-        // the point k at `ti + (t_first + k * dt) / f.dt` samples, the places kept per view (a division a point less)
-        ch[c] = places(t_first, dt, f.dt, n, |u| {
-            u.iter().map(|&u| oos_dsp::interp::linear(v, ti + u).unwrap_or(f32::NAN)).collect()
-        });
-    }
+    let pairs = points_into(f, m, (n, window, t_first), ti, taken, &mut ch);
     // the frame's samples inside the screen window
     let i0 = ((ti + t_first / f.dt).floor().max(0.0) as usize).min(len);
     let i1 = ((ti + (t_first + window) / f.dt).ceil().max(0.0) as usize).min(len);
@@ -497,6 +448,128 @@ pub fn resample(
         peak,
         point_sampled,
         input,
+    }
+}
+
+/// The points of `resample`: `n` points over `window` s from `t_first` relative to the trigger at sample `ti` of each
+/// channel of `f` with two samples or more into `out[c]` (the others left empty), for a frame taken as `taken` says.
+/// Returns whether they are min/max pairs.
+fn points_into(
+    f: &Frame,
+    m: &Model,
+    (n, window, t_first): (usize, f64, f64),
+    ti: f64,
+    taken: Taken,
+    out: &mut [Vec<f32>; NCH],
+) -> bool {
+    let dt = window / n.max(1) as f64;
+    // several samples per point and no averaging: the points become min/max pairs (the peak-detect branch below)
+    // a Peak detect frame below the full rate holds minimum and maximum in turn (`frame_peak`): pairs at any number of
+    // samples a point, or the points would interpolate between a minimum and a maximum (and miss a spike between
+    // two points)
+    // Average point-samples a frame of samples at any density: the mean of min/max pairs is a band as wide as the
+    // noise, not a thin trace (above the points' Nyquist rate a signal aliases). That the stock firmware's Average
+    // does the same is assumed, not yet verified on hardware. The pairs of an envelope (FPGA compression) stay pairs.
+    // Whether the frame was taken in Average comes with it (`Taken::points`), not from the mode now: a capture taken
+    // in Normal or Peak and drawn again in STOP after a switch to Average keeps its pairs. The same for Peak
+    // (`Taken::peak`): a Peak capture drawn again after a switch to another mode keeps its pairs at any density, and a
+    // Normal capture below two samples a point drawn again in Peak gets none it does not hold (a denser one gets
+    // them by its density, in any mode); High res does not average its minima and maxima
+    let peak = taken.peak;
+    let hires = m.acq == AcqMode::HiRes && !peak;
+    let pairs = (dt / f.dt >= 2.0 || peak) && !hires && !taken.points;
+    let per = dt / f.dt; // samples per output point
+    let sparse = !f.envelope && f.dt > 2.0 * dt;
+    if per >= 2.0 && hires || !pairs && !sparse {
+        // high res: the mean of the samples behind each point. A software mode: the hardware has no such filter,
+        // so it only gains where the record holds more samples than the screen has points.
+        // Otherwise linear: the point k at `ti + (t_first + k * dt) / f.dt` samples, the places kept per view (a
+        // division a point less). The channels of one length go through the kernel together (`oos_dsp::interp`:
+        // `means_each`, `linear_each`), which gives each channel's points as one channel's loop does, bit for bit.
+        by_length(f, out, n, |chs, outs| {
+            let len = chs[0].len();
+            if per >= 2.0 && hires {
+                let win = |k: usize| {
+                    let x = ti + (t_first + (k as f64 + 0.5) * dt) / f.dt;
+                    let a = (x - per / 2.0).max(0.0) as usize;
+                    let b = ((x + per / 2.0).ceil().max(0.0) as usize).min(len);
+                    a.min(b)..b
+                };
+                oos_dsp::interp::means_each(chs, n, win, outs);
+            } else {
+                places(t_first, dt, f.dt, n, |u| oos_dsp::interp::linear_each(chs, ti, u, outs));
+            }
+        });
+        return pairs;
+    }
+    for (v, out) in f.ch.iter().zip(out.iter_mut()) {
+        out.clear();
+        if v.len() < 2 {
+            continue;
+        }
+        if pairs {
+            // dense views (several samples per screen point): peak detect. Points 2j and 2j+1 share one span (two
+            // output points wide); 2j gets its minimum, 2j+1 its maximum, so noise and one-sample spikes stay
+            // visible like on the stock display. One pass per pair.
+            out.resize(n, f32::NAN);
+            // a Peak frame's span holds at least one minimum and one maximum, also with fewer samples than points
+            let per = if peak { per.max(1.0) } else { per };
+            for j in 0..n.div_ceil(2) {
+                let xm = ti + (t_first + (2 * j) as f64 * dt + 0.5 * dt) / f.dt;
+                if xm < -per || xm >= v.len() as f64 + per {
+                    continue;
+                }
+                let a = (xm - per).max(0.0) as usize;
+                let b = ((xm + per).ceil() as usize).min(v.len());
+                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                for &y in v[a.min(b)..b].iter().filter(|y| y.is_finite()) {
+                    lo = lo.min(y);
+                    hi = hi.max(y);
+                }
+                if lo <= hi {
+                    out[2 * j] = lo;
+                    if 2 * j + 1 < n {
+                        out[2 * j + 1] = hi;
+                    }
+                }
+            }
+            continue;
+        }
+        // sparse views (less than one sample per two screen points, fast time bases): windowed sinc like the stock
+        // "Auto" interpolation
+        let kernels = crate::board::board().kernels();
+        oos_dsp::interp::lanczos8_fixed_with(kernels, v, ti + t_first / f.dt, dt / f.dt, n, out);
+    }
+    pairs
+}
+
+/// `each(chs, outs)` for the channels of `f` with two samples or more, a call for each length among them: `chs` the
+/// channels of that length, `outs` their slices of `out`, `n` points each. The other channels' `out` is left empty.
+fn by_length(f: &Frame, out: &mut [Vec<f32>; NCH], n: usize, mut each: impl FnMut(&[&[f32]], &mut [&mut [f32]])) {
+    let mut done = [false; NCH];
+    for (c, o) in out.iter_mut().enumerate() {
+        if f.ch[c].len() < 2 {
+            done[c] = true;
+            o.clear();
+        } else {
+            // a buffer of `n` points already is overwritten as it stands
+            o.resize(n, 0.0);
+        }
+    }
+    for c in 0..NCH {
+        if done[c] {
+            continue;
+        }
+        let len = f.ch[c].len();
+        let group: [bool; NCH] = std::array::from_fn(|d| !done[d] && f.ch[d].len() == len);
+        let mut chs: [&[f32]; NCH] = [&[]; NCH];
+        let mut outs: [&mut [f32]; NCH] = Default::default();
+        let mut k = 0;
+        for (d, o) in out.iter_mut().enumerate().filter(|&(d, _)| group[d]) {
+            (chs[k], outs[k], done[d]) = (&f.ch[d], &mut o[..], true);
+            k += 1;
+        }
+        each(&chs[..k], &mut outs[..k]);
     }
 }
 
@@ -955,3 +1028,6 @@ mod bench {
         }
     }
 }
+
+#[cfg(test)]
+mod points_tests;

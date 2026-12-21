@@ -76,7 +76,7 @@ pub struct Stats<'a> {
 }
 
 /// One frame of the fast path into `ph`; false if its trigger edge was not found near the hardware trigger point.
-/// Sparse frames (fewer than 2 samples per column) take the record path (`sparse::draw_rows`, else `wave::to_record`).
+/// Sparse frames (fewer than 2 samples per column) take the record path (`sparse::draw_rows`, else `wave::draw_record`).
 pub fn draw_frame(ph: &mut Phosphor, m: &Model, f: &Frame, stats: Option<Stats>) -> bool {
     draw_rows(ph, m, f, stats, &mut Default::default())
 }
@@ -92,18 +92,8 @@ fn draw_rows(ph: &mut Phosphor, m: &Model, f: &Frame, stats: Option<Stats>, rows
     let pairs = crate::compress::live(f) && x_per_sample <= 0.5;
     if !pairs && (x_per_sample > 0.5 || f.envelope || f.roll || f.scan || crate::wave::drawn_as_record(f, m)) {
         let mut drew: [Range<usize>; NCH] = Default::default();
-        let t = crate::sparse::draw_rows(ph, m, f, 24, &mut drew).unwrap_or_else(|| {
-            let fr = std::sync::Arc::new(f.clone());
-            let window = tdiv * HDIV as f64;
-            let rec = crate::wave::to_record(&fr, m, 3600, window, m.delay as f64 - window / 2.0);
-            for c in 0..NCH {
-                if m.ch[c].on && !rec.ch[c].is_empty() {
-                    let view = (m.time_per_div(), m.delay);
-                    drew[c] = ph.draw_ex(c, m, view, rec.t0, rec.dt, &rec.ch[c], 24, None, rec.pairs);
-                }
-            }
-            rec.triggered
-        });
+        let t = crate::sparse::draw_rows(ph, m, f, 24, &mut drew)
+            .unwrap_or_else(|| crate::wave::draw_record(ph, m, f, 24, &mut drew));
         rows.iter_mut().zip(drew).for_each(|(r, d)| r.add(d));
         return t;
     }

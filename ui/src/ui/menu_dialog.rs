@@ -247,7 +247,8 @@ impl Ui {
     }
 
     /// Sets a choice item to the option `want`: one adjust step by the distance in the option list (every item with
-    /// options moves by index, cycling or clamped), else stepping until it shows `want`.
+    /// options moves by index, cycling or clamped), else stepping until it shows `want`. The trigger source list of the
+    /// LA goes to its entry directly (`la_pick`).
     pub(super) fn select_option(&mut self, it: Item, want: &str) {
         if it == Item::DecCphyRate {
             if let Some(rate) =
@@ -293,6 +294,9 @@ impl Ui {
                 self.workspace.measure_float = None;
                 self.relayout();
             }
+            return;
+        }
+        if self.la_pick(it, want) {
             return;
         }
         let opts = self.options(it);

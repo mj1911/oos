@@ -60,7 +60,8 @@ impl Ui {
         self.status_boxes().into_iter().find(|(b, _)| b.label == label).map(|(_, r)| r)
     }
     /// Start menu button left of the channel cards (all menus and key functions by touch).
-    /// The fork's compact bottom bar on the panel; `menu_btn` follows the frame on other screens.
+    /// The fork's compact bottom bar on the panel (tests); `menu_btn` follows the frame of the screen.
+    #[cfg(test)]
     pub(super) const MENU_BTN: Rect = Rect::new(4, H - BOTTOM_H + 3, 46, 30);
     pub(super) const SINGLE_BTN: Rect = Rect::new(104, 5, 54, 30);
     /// Run state pill at the panel's normal text size (`run_pill` grows with the text).

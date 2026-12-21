@@ -473,6 +473,10 @@ impl Ui {
                 self.m.status = TrigStatus::Stop;
             }
             self.counts.wfm_rate = 0.0;
+        } else if !session && !live {
+            // nothing on: the screen's acquisition step is skipped, no frame is shown, so the status of the last one
+            // does not stand (#1185)
+            self.m.status = TrigStatus::Wait;
         }
         self.step_grade();
     }
@@ -1973,6 +1977,24 @@ mod polls_tests {
 #[cfg(test)]
 mod rate_tests {
     use super::*;
+
+    // Break it catches (#1185): with every channel and the logic analyser off the screen skips its acquisition step,
+    // and the status of the last frame (TRIG'D) stood in RUN for good; it waits, and STOP still says STOP
+    #[test]
+    fn with_nothing_on_the_status_waits_in_run() {
+        let mut ui = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+        (ui.m.run, ui.m.trig_mode, ui.m.status) = (RunState::Run, TrigMode::Normal, TrigStatus::Triggered);
+        ui.step(0.02);
+        assert_eq!(ui.m.status, TrigStatus::Triggered, "a channel on: the status stands until the wait is over");
+        for c in 0..NCH {
+            ui.m.ch[c].on = false;
+        }
+        ui.step(0.02);
+        assert_eq!(ui.m.status, TrigStatus::Wait);
+        ui.m.run = RunState::Stop;
+        ui.step(0.02);
+        assert_eq!(ui.m.status, TrigStatus::Stop);
+    }
 
     #[test]
     fn force_on_non_hardware_sources_keeps_natural_interval() {
